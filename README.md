@@ -16,9 +16,10 @@ Application Android open-source (Kotlin + Jetpack Compose) permettant de communi
   - Authentification AES-128-ECB + keepalive horloge Unix (offset 62).
   - Vitesse instantanée BLE (`km/h`), niveau d'assistance **PAS** (`x/5`), batterie (`%`), état du **phare**, **ODO** et **TRIP**.
 - **Navigation GPS gratuite projetée sur l'écran B02N** :
+  - **Carte interactive CyclOSM / OpenStreetMap** (`osmdroid`) affichant directement les pistes cyclables et voies vertes (zoom, déplacement, recentrage GPS, destination par appui long sur la carte).
   - Recherche d'adresse gratuite via **OpenStreetMap Nominatim**.
-  - Calcul d'itinéraire vélo étape par étape gratuit via **OSRM Cycling** (aucune clé API ni abonnement requis).
-  - Envoi des flèches de direction et distances restantes vers l'écran B02N (`DST=0xF1`, `CMD=0x03`).
+  - Calcul d'itinéraire vélo **sécurisé** via **Valhalla OSM** (profil *Sécurisé* privilégiant pistes cyclables, voies vertes et rues calmes, avec choix *Équilibré* / *Direct* et fallback **OSRM Cycling**).
+  - **Recalcul automatique d'itinéraire** en cas de sortie de route (> 45 m), avec mise à jour immédiate sur la carte et sur l'écran B02N (`DST=0xF1`, `CMD=0x03`).
 - **Enregistrement et historique des trajets (Room)** :
   - Sauvegarde locale de la durée, distance, vitesse moyenne/max et delta ODO brut.
 - **Outils avancés (onglet Réglages)** :

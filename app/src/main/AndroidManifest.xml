@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Network (géocodage adresse OSM & routage vélo OSRM) -->
+    <!-- Network (géocodage adresse OSM, tuiles CyclOSM & routage vélo) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Bluetooth permissions -->
     <uses-permission

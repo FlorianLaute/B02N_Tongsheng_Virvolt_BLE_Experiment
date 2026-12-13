@@ -9,6 +9,8 @@ import com.example.virvolt.ble.VirvoltClient
 import com.example.virvolt.data.local.DevicePreferences
 import com.example.virvolt.data.local.VirvoltDatabase
 import com.example.virvolt.navigation.GpsLocationTracker
+import org.osmdroid.config.Configuration
+import java.io.File
 
 /**
  * Application principale B02N / Virvolt 900 BLE
@@ -37,6 +39,12 @@ class VirvoltApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        val osmConfig = Configuration.getInstance()
+        osmConfig.userAgentValue = "$packageName/1.0"
+        val osmBase = File(cacheDir, "osmdroid")
+        osmConfig.osmdroidBasePath = osmBase
+        osmConfig.osmdroidTileCache = File(osmBase, "tiles")
+
         devicePreferences = DevicePreferences(this)
         database = VirvoltDatabase.getInstance(this)
         bleScanner = BleScanner(this)

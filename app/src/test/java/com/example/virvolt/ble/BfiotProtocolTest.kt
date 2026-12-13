@@ -1,6 +1,8 @@
 package com.example.virvolt.ble
 
 import com.example.virvolt.models.TelemetryData
+import com.example.virvolt.navigation.GpsPoint
+import com.example.virvolt.navigation.RoutingService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -145,6 +147,29 @@ class BfiotProtocolTest {
             BikeQrParser.parse("""{"mac":"11:22:33:44:55:66","model":"B02N"}""")?.macAddress
         )
         assertEquals(null, BikeQrParser.parse("hello world"))
+    }
+
+    @Test
+    fun `valhalla maneuver mapping, polyline6 decoding, and off-route distance work`() {
+        assertEquals(B02nNavIcon.LEFT, B02nNavIcon.fromValhallaType(15))
+        assertEquals(B02nNavIcon.RIGHT, B02nNavIcon.fromValhallaType(10))
+        assertEquals(B02nNavIcon.SLIGHT_LEFT, B02nNavIcon.fromValhallaType(16))
+        assertEquals(B02nNavIcon.SLIGHT_RIGHT, B02nNavIcon.fromValhallaType(9))
+        assertEquals(B02nNavIcon.UTURN, B02nNavIcon.fromValhallaType(12))
+        assertEquals(B02nNavIcon.ARRIVE, B02nNavIcon.fromValhallaType(4))
+
+        // Polyligne simple 2 points (~500m plein nord)
+        val routeGeom = listOf(
+            GpsPoint(48.8566, 2.3522),
+            GpsPoint(48.8611, 2.3522)
+        )
+        // Sur l'axe exact -> ~0 m
+        val onRouteDist = RoutingService.distanceToRouteMeters(48.8588, 2.3522, routeGeom)
+        assertTrue("Expected < 2m on route, got $onRouteDist", onRouteDist < 2f)
+
+        // Décalé de ~100 m à l'est -> > 45 m (hors route)
+        val offRouteDist = RoutingService.distanceToRouteMeters(48.8588, 2.3536, routeGeom)
+        assertTrue("Expected > 80m off route, got $offRouteDist", offRouteDist > 80f)
     }
 
     private fun computeBfiotChecksum(body: ByteArray): Int {

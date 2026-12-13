@@ -14,11 +14,13 @@ import com.example.virvolt.ble.ScannedBleDevice
 import com.example.virvolt.ble.TelemetryDecoder
 import com.example.virvolt.ble.VirvoltClient
 import com.example.virvolt.data.local.TripEntity
+import com.example.virvolt.navigation.CyclingProfile
 import com.example.virvolt.navigation.CyclingRoute
 import com.example.virvolt.navigation.GpsTrackState
 import com.example.virvolt.navigation.NavigationProjectionUpdate
 import com.example.virvolt.navigation.PlaceSuggestion
 import com.example.virvolt.navigation.RoutingService
+import java.util.Locale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,7 +34,12 @@ import kotlinx.coroutines.launch
 data class NavigationUiState(
     val isSearching: Boolean = false,
     val suggestions: List<PlaceSuggestion> = emptyList(),
+    val selectedProfile: CyclingProfile = CyclingProfile.SAFE,
+    val selectedDestination: PlaceSuggestion? = null,
     val isCalculatingRoute: Boolean = false,
+    val isRerouting: Boolean = false,
+    val autoRerouteEnabled: Boolean = true,
+    val rerouteCount: Int = 0,
     val route: CyclingRoute? = null,
     val isProjectingToBike: Boolean = false,
     val currentStepIndex: Int = 0,
@@ -77,6 +84,9 @@ class VirvoltViewModel(
     private var connectJob: Job? = null
     private var tripTimerJob: Job? = null
     private var navigationProjectionJob: Job? = null
+    private var rerouteJob: Job? = null
+    private var consecutiveOffRouteCount: Int = 0
+    private var lastRerouteTimestampMs: Long = 0L
 
     // --- BLE Scanner & sélection ---
     val scannedDevices: StateFlow<List<ScannedBleDevice>> = bleScanner.devices
@@ -151,6 +161,46 @@ class VirvoltViewModel(
 
     init {
         attachClientForAddress(prefs.lastDeviceAddress)
+        observeGpsForNavigation()
+    }
+
+    private fun observeGpsForNavigation() {
+        viewModelScope.launch {
+            gpsTracker.state.collect { gps ->
+                val ui = _navigationUi.value
+                val activeRoute = ui.route ?: return@collect
+                val lat = gps.latitude ?: return@collect
+                val lon = gps.longitude ?: return@collect
+
+                val update = RoutingService.computeProjectionUpdate(
+                    route = activeRoute,
+                    currentLat = lat,
+                    currentLon = lon,
+                    previousStepIndex = ui.currentStepIndex
+                )
+
+                _navigationUi.value = _navigationUi.value.copy(
+                    currentStepIndex = update.currentStepIndex,
+                    projection = update
+                )
+
+                if (update.isOffRoute && !update.arrived && ui.autoRerouteEnabled) {
+                    consecutiveOffRouteCount += 1
+                    val now = System.currentTimeMillis()
+                    if (consecutiveOffRouteCount >= 2 &&
+                        !ui.isRerouting &&
+                        !ui.isCalculatingRoute &&
+                        now - lastRerouteTimestampMs > 12_000L
+                    ) {
+                        consecutiveOffRouteCount = 0
+                        lastRerouteTimestampMs = now
+                        triggerAutoReroute(lat, lon, update.distanceFromRouteMeters?.toInt() ?: 0)
+                    }
+                } else {
+                    consecutiveOffRouteCount = 0
+                }
+            }
+        }
     }
 
     // --- BLE Scan & Sélection ---
@@ -566,31 +616,60 @@ class VirvoltViewModel(
         }
     }
 
+    fun setCyclingProfile(profile: CyclingProfile) {
+        if (_navigationUi.value.selectedProfile == profile) return
+        _navigationUi.value = _navigationUi.value.copy(selectedProfile = profile)
+        val dest = _navigationUi.value.selectedDestination
+        if (dest != null && gpsState.value.latitude != null && gpsState.value.longitude != null) {
+            selectDestinationAndComputeRoute(dest)
+        }
+    }
+
+    fun setAutoRerouteEnabled(enabled: Boolean) {
+        _navigationUi.value = _navigationUi.value.copy(autoRerouteEnabled = enabled)
+    }
+
+    fun selectDestinationByCoordinates(latitude: Double, longitude: Double) {
+        val label = String.format(Locale.US, "Point carte (%.4f, %.4f)", latitude, longitude)
+        selectDestinationAndComputeRoute(
+            PlaceSuggestion(
+                displayName = label,
+                shortName = label,
+                latitude = latitude,
+                longitude = longitude
+            )
+        )
+    }
+
     fun selectDestinationAndComputeRoute(place: PlaceSuggestion) {
         if (!gpsState.value.isTracking && gpsTracker.hasLocationPermission()) {
             gpsTracker.startTracking()
         }
 
         gpsTracker.setTargetWaypoint(place.shortName, place.latitude, place.longitude)
+        consecutiveOffRouteCount = 0
 
         val currentLat = gpsState.value.latitude
         val currentLon = gpsState.value.longitude
         if (currentLat == null || currentLon == null) {
             _navigationUi.value = _navigationUi.value.copy(
+                selectedDestination = place,
                 suggestions = emptyList(),
-                statusMessage = "Destination \"${place.shortName}\" sélectionnée — active le GPS (en attente de position pour calculer la route vélo)"
+                statusMessage = "Destination \"${place.shortName}\" sélectionnée — en attente de fix GPS pour calculer l'itinéraire vélo"
             )
             return
         }
 
+        val profile = _navigationUi.value.selectedProfile
         viewModelScope.launch {
             _navigationUi.value = _navigationUi.value.copy(
+                selectedDestination = place,
                 isCalculatingRoute = true,
                 suggestions = emptyList(),
-                statusMessage = "Calcul de l'itinéraire vélo vers ${place.shortName}..."
+                statusMessage = "Calcul itinéraire ${profile.shortLabel} vers ${place.shortName}..."
             )
 
-            val routeResult = RoutingService.fetchCyclingRoute(currentLat, currentLon, place)
+            val routeResult = RoutingService.fetchCyclingRoute(currentLat, currentLon, place, profile)
             routeResult.fold(
                 onSuccess = { route ->
                     val initialProjection = RoutingService.computeProjectionUpdate(
@@ -604,13 +683,68 @@ class VirvoltViewModel(
                         route = route,
                         currentStepIndex = initialProjection.currentStepIndex,
                         projection = initialProjection,
-                        statusMessage = "Itinéraire prêt : ${route.steps.size} étapes (${route.totalDistanceMeters} m)"
+                        statusMessage = "${route.engineName} : ${route.steps.size} étapes (${route.totalDistanceMeters} m)"
                     )
                 },
                 onFailure = { err ->
                     _navigationUi.value = _navigationUi.value.copy(
                         isCalculatingRoute = false,
                         statusMessage = "Erreur calcul itinéraire : ${err.message}"
+                    )
+                }
+            )
+        }
+    }
+
+    private fun triggerAutoReroute(fromLat: Double, fromLon: Double, offRouteMeters: Int) {
+        val destination = _navigationUi.value.selectedDestination ?: return
+        val profile = _navigationUi.value.selectedProfile
+
+        rerouteJob?.cancel()
+        rerouteJob = viewModelScope.launch {
+            Log.i(TAG, "Hors itinéraire (${offRouteMeters}m) -> recalcul automatique (${profile.shortLabel})")
+            _navigationUi.value = _navigationUi.value.copy(
+                isRerouting = true,
+                statusMessage = "Hors itinéraire (${offRouteMeters} m) — recalcul ${profile.shortLabel}..."
+            )
+
+            val routeResult = RoutingService.fetchCyclingRoute(fromLat, fromLon, destination, profile)
+            routeResult.fold(
+                onSuccess = { newRoute ->
+                    val proj = RoutingService.computeProjectionUpdate(
+                        route = newRoute,
+                        currentLat = fromLat,
+                        currentLon = fromLon,
+                        previousStepIndex = 0
+                    )
+                    val newCount = _navigationUi.value.rerouteCount + 1
+                    _navigationUi.value = _navigationUi.value.copy(
+                        isRerouting = false,
+                        route = newRoute,
+                        currentStepIndex = proj.currentStepIndex,
+                        projection = proj,
+                        rerouteCount = newCount,
+                        statusMessage = "Itinéraire recalculé (#$newCount · ${newRoute.engineName})"
+                    )
+                    // Pousser immédiatement la nouvelle direction sur l'écran B02N si projection active
+                    val client = virvoltClient
+                    if (_navigationUi.value.isProjectingToBike && client != null && client.isConnected()) {
+                        client.sendNavigationProjectionUpdate(
+                            curStepRetainDistanceM = proj.curStepRetainDistance,
+                            curIconType = proj.curIconType,
+                            nextStepDistanceM = proj.nextStepDistance,
+                            nextIconType = proj.nextIconType,
+                            nextNextStepDistanceM = proj.nextNextStepDistance,
+                            nextNextIconType = proj.nextNextIconType,
+                            pathRetainDistanceM = proj.pathRetainDistance
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    Log.w(TAG, "Échec recalcul automatique : ${err.message}")
+                    _navigationUi.value = _navigationUi.value.copy(
+                        isRerouting = false,
+                        statusMessage = "Recalcul impossible (${err.message ?: "réseau"}) — reprise au prochain signal"
                     )
                 }
             )
@@ -775,15 +909,22 @@ class VirvoltViewModel(
     }
 
     fun clearRoute() {
+        rerouteJob?.cancel()
+        rerouteJob = null
+        consecutiveOffRouteCount = 0
         stopBikeNavigationProjection()
         gpsTracker.clearTargetWaypoint()
-        _navigationUi.value = NavigationUiState()
+        _navigationUi.value = NavigationUiState(
+            selectedProfile = _navigationUi.value.selectedProfile,
+            autoRerouteEnabled = _navigationUi.value.autoRerouteEnabled
+        )
     }
 
     override fun onCleared() {
         super.onCleared()
         tripTimerJob?.cancel()
         navigationProjectionJob?.cancel()
+        rerouteJob?.cancel()
         bleScanner.stopScan()
         gpsTracker.stopTracking()
         disconnect()

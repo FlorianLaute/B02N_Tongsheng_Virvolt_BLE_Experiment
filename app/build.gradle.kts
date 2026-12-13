@@ -130,6 +130,9 @@ dependencies {
     // Google Play Services QR Code Scanner (appairage rapide par QR code)
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
 
+    // Carte interactive OpenStreetMap / CyclOSM (sans clé API)
+    implementation("org.osmdroid:osmdroid-android:6.1.20")
+
     // Testing
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")

@@ -4,3 +4,6 @@
 
 # Keep Room database
 -keep class * extends androidx.room.RoomDatabase
+
+# Keep osmdroid map engine
+-keep class org.osmdroid.** { *; }

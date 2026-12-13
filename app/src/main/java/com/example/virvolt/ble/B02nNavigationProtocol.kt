@@ -47,6 +47,22 @@ object B02nNavIcon {
         }
     }
 
+    /**
+     * Convertit un code de manœuvre Valhalla (1..37) vers l'icône B02N correspondante
+     */
+    fun fromValhallaType(valhallaType: Int): Int = when (valhallaType) {
+        4, 5, 6 -> ARRIVE // kDestination, kDestinationRight, kDestinationLeft
+        9, 18, 20, 23 -> SLIGHT_RIGHT // kSlightRight, kRampRight, kExitRight, kStayRight
+        10 -> RIGHT // kRight
+        11 -> SHARP_RIGHT // kSharpRight
+        12, 13 -> UTURN // kUturnRight, kUturnLeft
+        14 -> SHARP_LEFT // kSharpLeft
+        15 -> LEFT // kLeft
+        16, 19, 21, 24 -> SLIGHT_LEFT // kSlightLeft, kRampLeft, kExitLeft, kStayLeft
+        26, 27 -> RIGHT // kRoundaboutEnter, kRoundaboutExit
+        else -> STRAIGHT // kStart, kBecomes, kContinue, kStayStraight, kMerge, etc.
+    }
+
     fun symbol(iconCode: Int): String = when (iconCode) {
         STRAIGHT -> "↑"
         LEFT -> "←"

@@ -1,6 +1,5 @@
 package com.example.virvolt.navigation
 
-import android.location.Location
 import android.util.Log
 import com.example.virvolt.ble.B02nNavIcon
 import kotlinx.coroutines.Dispatchers
@@ -11,6 +10,45 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/**
+ * Profil de routage vélo : par défaut "Sécurisé" (privilégie pistes cyclables,
+ * voies vertes, chemins dédiés et rues calmes en évitant les grands axes routiers).
+ */
+enum class CyclingProfile(
+    val label: String,
+    val shortLabel: String,
+    val useRoads: Double,
+    val useHills: Double,
+    val avoidBadSurfaces: Double
+) {
+    SAFE(
+        label = "Vélo sécurisé (pistes & voies vertes)",
+        shortLabel = "Sécurisé",
+        useRoads = 0.05,
+        useHills = 0.25,
+        avoidBadSurfaces = 0.4
+    ),
+    BALANCED(
+        label = "Vélo équilibré",
+        shortLabel = "Équilibré",
+        useRoads = 0.25,
+        useHills = 0.4,
+        avoidBadSurfaces = 0.3
+    ),
+    FAST(
+        label = "Vélo rapide / direct",
+        shortLabel = "Direct",
+        useRoads = 0.55,
+        useHills = 0.5,
+        avoidBadSurfaces = 0.6
+    )
+}
 
 data class PlaceSuggestion(
     val displayName: String,
@@ -25,9 +63,11 @@ data class RouteStep(
     val maneuverType: String,
     val maneuverModifier: String,
     val iconCode: Int,
-    val maneuverPoint: GpsPoint
+    val maneuverPoint: GpsPoint,
+    val customInstruction: String? = null
 ) {
     fun humanInstruction(): String {
+        if (!customInstruction.isNullOrBlank()) return customInstruction
         val action = when (iconCode) {
             B02nNavIcon.STRAIGHT -> "Continuer tout droit"
             B02nNavIcon.LEFT -> "Tourner à gauche"
@@ -54,7 +94,9 @@ data class CyclingRoute(
     val totalDistanceMeters: Int,
     val totalDurationSeconds: Int,
     val geometry: List<GpsPoint>,
-    val steps: List<RouteStep>
+    val steps: List<RouteStep>,
+    val profile: CyclingProfile = CyclingProfile.SAFE,
+    val engineName: String = "Valhalla OSM"
 )
 
 data class NavigationProjectionUpdate(
@@ -68,18 +110,24 @@ data class NavigationProjectionUpdate(
     val pathRetainDistance: Int,
     val currentInstruction: String,
     val nextInstruction: String?,
+    val distanceFromRouteMeters: Float?,
+    val isOffRoute: Boolean,
     val arrived: Boolean
 )
 
 /**
  * Service gratuit de recherche d'adresse (OpenStreetMap Nominatim) et de calcul d'itinéraire vélo
- * étape par étape (OSRM Cycling) — aucune clé API payante requise.
+ * sécurisé étape par étape :
+ * 1. Valhalla FOSSGIS OSM (`costing = bicycle`, `use_roads = 0.05` pour privilégier pistes cyclables
+ *    et voies vertes, instructions turn-by-turn natives en français).
+ * 2. Fallback automatique vers OSRM Cycling si Valhalla est indisponible.
  */
 object RoutingService {
 
     private const val TAG = "RoutingService"
-    private const val USER_AGENT = "Virvolt900B02N-Android/1.0 (open-source ebike app)"
+    private const val USER_AGENT = "B02N-Virvolt-BLE-Android/1.0 (open-source cycling app)"
     private const val TIMEOUT_MS = 10_000
+    const val OFF_ROUTE_THRESHOLD_METERS = 45f
 
     /**
      * Recherche d'adresses / lieux via OpenStreetMap Nominatim
@@ -120,13 +168,30 @@ object RoutingService {
     }
 
     /**
-     * Calcule un itinéraire vélo étape par étape entre deux coordonnées GPS (OSRM Cycling gratuit)
+     * Calcule un itinéraire vélo étape par étape (Valhalla sécurisé en priorité, fallback OSRM Bike)
      */
     suspend fun fetchCyclingRoute(
         fromLat: Double,
         fromLon: Double,
-        destination: PlaceSuggestion
+        destination: PlaceSuggestion,
+        profile: CyclingProfile = CyclingProfile.SAFE
     ): Result<CyclingRoute> = withContext(Dispatchers.IO) {
+        var lastError: Exception? = null
+
+        // 1. Moteur principal : Valhalla OSM (privilégie fortement pistes cyclables & voies vertes)
+        try {
+            val valhallaBody = buildValhallaRequestBody(fromLat, fromLon, destination, profile)
+            val response = httpPostJson("https://valhalla1.openstreetmap.de/route", valhallaBody)
+            val parsed = parseValhallaResponse(response, destination, profile)
+            if (parsed != null) {
+                return@withContext Result.success(parsed)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Échec Valhalla OSM, bascule vers OSRM Bike : ${e.message}")
+            lastError = e
+        }
+
+        // 2. Fallback : OSRM Cycling
         val coords = String.format(
             Locale.US,
             "%.6f,%.6f;%.6f,%.6f",
@@ -139,11 +204,10 @@ object RoutingService {
             "https://router.project-osrm.org/route/v1/cycling/$coords?overview=full&geometries=geojson&steps=true"
         )
 
-        var lastError: Exception? = null
         for (url in endpoints) {
             try {
                 val body = httpGet(url)
-                val parsed = parseOsrmResponse(body, destination)
+                val parsed = parseOsrmResponse(body, destination, profile)
                 if (parsed != null) {
                     return@withContext Result.success(parsed)
                 }
@@ -156,7 +220,121 @@ object RoutingService {
         Result.failure(lastError ?: IllegalStateException("Impossible de calculer l'itinéraire vélo"))
     }
 
-    internal fun parseOsrmResponse(jsonText: String, destination: PlaceSuggestion): CyclingRoute? {
+    internal fun buildValhallaRequestBody(
+        fromLat: Double,
+        fromLon: Double,
+        destination: PlaceSuggestion,
+        profile: CyclingProfile
+    ): String {
+        val root = JSONObject().apply {
+            put(
+                "locations",
+                JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("lat", fromLat)
+                        put("lon", fromLon)
+                    })
+                    put(JSONObject().apply {
+                        put("lat", destination.latitude)
+                        put("lon", destination.longitude)
+                    })
+                }
+            )
+            put("costing", "bicycle")
+            put(
+                "costing_options",
+                JSONObject().apply {
+                    put(
+                        "bicycle",
+                        JSONObject().apply {
+                            put("bicycle_type", "Hybrid")
+                            put("use_roads", profile.useRoads)
+                            put("use_hills", profile.useHills)
+                            put("avoid_bad_surfaces", profile.avoidBadSurfaces)
+                            put("cycling_speed", 20.0)
+                        }
+                    )
+                }
+            )
+            put(
+                "directions_options",
+                JSONObject().apply {
+                    put("units", "kilometers")
+                    put("language", "fr-FR")
+                }
+            )
+        }
+        return root.toString()
+    }
+
+    internal fun parseValhallaResponse(
+        jsonText: String,
+        destination: PlaceSuggestion,
+        profile: CyclingProfile = CyclingProfile.SAFE
+    ): CyclingRoute? {
+        val root = JSONObject(jsonText)
+        val trip = root.optJSONObject("trip") ?: return null
+        val legs = trip.optJSONArray("legs") ?: return null
+        if (legs.length() == 0) return null
+
+        val leg = legs.getJSONObject(0)
+        val summary = leg.optJSONObject("summary") ?: trip.optJSONObject("summary")
+        val totalDistance = ((summary?.optDouble("length", 0.0) ?: 0.0) * 1000.0).toInt()
+        val totalDuration = (summary?.optDouble("time", 0.0) ?: 0.0).toInt()
+
+        val encodedShape = leg.optString("shape", "")
+        val geometry = if (encodedShape.isNotEmpty()) decodePolyline6(encodedShape) else emptyList()
+
+        val maneuvers = leg.optJSONArray("maneuvers") ?: return null
+        val stepsList = mutableListOf<RouteStep>()
+
+        for (i in 0 until maneuvers.length()) {
+            val m = maneuvers.getJSONObject(i)
+            val typeInt = m.optInt("type", 8)
+            val distMeters = (m.optDouble("length", 0.0) * 1000.0).toInt()
+            val instruction = m.optString("instruction", "").trim()
+            val streetNames = m.optJSONArray("street_names")
+            val roadName = if (streetNames != null && streetNames.length() > 0) {
+                streetNames.optString(0, "")
+            } else {
+                ""
+            }
+            val shapeIdx = m.optInt("begin_shape_index", 0)
+            val point = geometry.getOrNull(shapeIdx)
+                ?: GpsPoint(destination.latitude, destination.longitude)
+
+            stepsList.add(
+                RouteStep(
+                    distanceMeters = distMeters,
+                    roadName = roadName,
+                    maneuverType = "valhalla_$typeInt",
+                    maneuverModifier = "",
+                    iconCode = B02nNavIcon.fromValhallaType(typeInt),
+                    maneuverPoint = point,
+                    customInstruction = instruction.ifBlank { null }
+                )
+            )
+        }
+
+        if (stepsList.isEmpty()) return null
+
+        return CyclingRoute(
+            destinationName = destination.shortName,
+            destinationPoint = GpsPoint(destination.latitude, destination.longitude),
+            totalDistanceMeters = totalDistance,
+            totalDurationSeconds = totalDuration,
+            geometry = geometry,
+            steps = stepsList,
+            profile = profile,
+            engineName = "Valhalla (${profile.shortLabel})"
+        )
+    }
+
+    internal fun parseOsrmResponse(
+        jsonText: String,
+        destination: PlaceSuggestion,
+        profile: CyclingProfile = CyclingProfile.SAFE
+    ): CyclingRoute? {
         val root = JSONObject(jsonText)
         if (root.optString("code") != "Ok") return null
 
@@ -167,7 +345,6 @@ object RoutingService {
         val totalDistance = route.optDouble("distance", 0.0).toInt()
         val totalDuration = route.optDouble("duration", 0.0).toInt()
 
-        // Polyligne complète de la route
         val geometryPoints = mutableListOf<GpsPoint>()
         val geom = route.optJSONObject("geometry")
         val coordArray = geom?.optJSONArray("coordinates")
@@ -182,7 +359,6 @@ object RoutingService {
             }
         }
 
-        // Étapes turn-by-turn
         val stepsList = mutableListOf<RouteStep>()
         val legs = route.optJSONArray("legs")
         if (legs != null) {
@@ -223,13 +399,94 @@ object RoutingService {
             totalDistanceMeters = totalDistance,
             totalDurationSeconds = totalDuration,
             geometry = geometryPoints,
-            steps = stepsList
+            steps = stepsList,
+            profile = profile,
+            engineName = "OSRM Vélo"
         )
     }
 
     /**
-     * Calcule la progression courante sur l'itinéraire et prépare les 3 prochaines manœuvres
-     * au format exact attendu par l'écran B02N (cf. LT3/z).
+     * Décode une polyligne encodée Valhalla (précision 1e-6)
+     */
+    fun decodePolyline6(encoded: String): List<GpsPoint> {
+        val points = ArrayList<GpsPoint>()
+        var index = 0
+        val len = encoded.length
+        var lat = 0
+        var lon = 0
+
+        while (index < len) {
+            var shift = 0
+            var result = 0
+            while (index < len) {
+                val b = encoded[index++].code - 63
+                result = result or ((b and 0x1F) shl shift)
+                shift += 5
+                if (b < 0x20) break
+            }
+            val dLat = if ((result and 1) != 0) (result shr 1).inv() else (result shr 1)
+            lat += dLat
+
+            shift = 0
+            result = 0
+            while (index < len) {
+                val b = encoded[index++].code - 63
+                result = result or ((b and 0x1F) shl shift)
+                shift += 5
+                if (b < 0x20) break
+            }
+            val dLon = if ((result and 1) != 0) (result shr 1).inv() else (result shr 1)
+            lon += dLon
+
+            points.add(GpsPoint(latitude = lat / 1e6, longitude = lon / 1e6))
+        }
+        return points
+    }
+
+    /**
+     * Distance minimale (en mètres) entre la position GPS courante et la polyligne de l'itinéraire.
+     * Sert à détecter une sortie de route pour déclencher le recalcul automatique.
+     */
+    fun distanceToRouteMeters(lat: Double, lon: Double, geometry: List<GpsPoint>): Float {
+        if (geometry.isEmpty()) return 0f
+        if (geometry.size == 1) {
+            return haversineMeters(lat, lon, geometry[0].latitude, geometry[0].longitude)
+        }
+
+        val cosLat = cos(Math.toRadians(lat))
+        val metersPerDegLat = 111_320.0
+        val metersPerDegLon = 111_320.0 * cosLat
+
+        var minDist = Double.MAX_VALUE
+        for (i in 0 until geometry.lastIndex) {
+            val a = geometry[i]
+            val b = geometry[i + 1]
+            val ax = (a.longitude - lon) * metersPerDegLon
+            val ay = (a.latitude - lat) * metersPerDegLat
+            val bx = (b.longitude - lon) * metersPerDegLon
+            val by = (b.latitude - lat) * metersPerDegLat
+
+            val dx = bx - ax
+            val dy = by - ay
+            val segLenSq = dx * dx + dy * dy
+            val t = if (segLenSq > 1e-9) {
+                ((-ax * dx - ay * dy) / segLenSq).coerceIn(0.0, 1.0)
+            } else {
+                0.0
+            }
+            val projX = ax + t * dx
+            val projY = ay + t * dy
+            val dist = hypot(projX, projY)
+            if (dist < minDist) {
+                minDist = dist
+            }
+        }
+        return minDist.toFloat()
+    }
+
+    /**
+     * Calcule la progression courante sur l'itinéraire, détecte si le cycliste est hors-route,
+     * et prépare les 3 prochaines manœuvres au format exact de l'écran B02N.
      */
     fun computeProjectionUpdate(
         route: CyclingRoute,
@@ -238,29 +495,44 @@ object RoutingService {
         previousStepIndex: Int
     ): NavigationProjectionUpdate {
         val steps = route.steps
-        // Dans OSRM : steps[0] = "depart" (distance jusqu'au 1er virage = steps[0].distanceMeters),
-        // steps[1] = 1er virage réel, ..., steps.last() = "arrive".
         val lastIdx = steps.lastIndex
         var stepIdx = previousStepIndex.coerceIn(0, lastIdx)
 
-        // Si on a une position GPS, avancer automatiquement vers l'étape suivante lorsqu'on franchit un virage
+        val distFromRoute = if (currentLat != null && currentLon != null && route.geometry.isNotEmpty()) {
+            distanceToRouteMeters(currentLat, currentLon, route.geometry)
+        } else {
+            null
+        }
+        val isOffRoute = distFromRoute != null && distFromRoute > OFF_ROUTE_THRESHOLD_METERS
+
+        // Avancer automatiquement vers l'étape suivante lorsqu'on franchit un virage
         if (currentLat != null && currentLon != null && stepIdx < lastIdx) {
-            val distToNextManeuver = distanceMeters(
+            val distToUpcoming = haversineMeters(
                 currentLat, currentLon,
                 steps[stepIdx + 1].maneuverPoint.latitude,
                 steps[stepIdx + 1].maneuverPoint.longitude
             )
-            if (distToNextManeuver < 18f) {
+            if (distToUpcoming < 22f) {
                 stepIdx = (stepIdx + 1).coerceAtMost(lastIdx)
+            } else if (stepIdx + 2 <= lastIdx) {
+                // Si on a déjà passé le virage (ex. GPS rafraîchi tardivement) et qu'on est plus proche du suivant
+                val distToAfter = haversineMeters(
+                    currentLat, currentLon,
+                    steps[stepIdx + 2].maneuverPoint.latitude,
+                    steps[stepIdx + 2].maneuverPoint.longitude
+                )
+                if (distToAfter < distToUpcoming && distToAfter < steps[stepIdx + 1].distanceMeters.toFloat()) {
+                    stepIdx = (stepIdx + 1).coerceAtMost(lastIdx)
+                }
             }
         }
 
         val arrived = stepIdx >= lastIdx || (
             currentLat != null && currentLon != null &&
-                distanceMeters(
+                haversineMeters(
                     currentLat, currentLon,
                     route.destinationPoint.latitude, route.destinationPoint.longitude
-                ) < 20f
+                ) < 22f
             )
 
         if (arrived) {
@@ -275,14 +547,15 @@ object RoutingService {
                 pathRetainDistance = 0,
                 currentInstruction = "Vous êtes arrivé à ${route.destinationName}",
                 nextInstruction = null,
+                distanceFromRouteMeters = distFromRoute,
+                isOffRoute = false,
                 arrived = true
             )
         }
 
-        // La manœuvre à afficher à l'écran B02N est celle vers laquelle on roule (steps[stepIdx + 1])
         val upcomingStep = steps[(stepIdx + 1).coerceAtMost(lastIdx)]
         val curRetainDist = if (currentLat != null && currentLon != null) {
-            distanceMeters(
+            haversineMeters(
                 currentLat, currentLon,
                 upcomingStep.maneuverPoint.latitude,
                 upcomingStep.maneuverPoint.longitude
@@ -316,14 +589,21 @@ object RoutingService {
             pathRetainDistance = remainingTotal,
             currentInstruction = upcomingStep.humanInstruction(),
             nextInstruction = nextStep?.humanInstruction(),
+            distanceFromRouteMeters = distFromRoute,
+            isOffRoute = isOffRoute,
             arrived = false
         )
     }
 
-    private fun distanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Float {
-        val out = FloatArray(1)
-        Location.distanceBetween(lat1, lon1, lat2, lon2, out)
-        return out[0]
+    fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Float {
+        val r = 6_371_000.0
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val a = sin(dLat / 2) * sin(dLat / 2) +
+            cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) *
+            sin(dLon / 2) * sin(dLon / 2)
+        val c = 2 * atan2(sqrt(a), sqrt(1 - a))
+        return (r * c).toFloat()
     }
 
     private fun httpGet(urlStr: String): String {
@@ -336,6 +616,30 @@ object RoutingService {
             setRequestProperty("Accept-Language", "fr")
         }
         try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw IllegalStateException("HTTP $code")
+            }
+            return conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun httpPostJson(urlStr: String, jsonBody: String): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = TIMEOUT_MS
+            readTimeout = TIMEOUT_MS
+            setRequestProperty("User-Agent", USER_AGENT)
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Accept", "application/json")
+        }
+        try {
+            conn.outputStream.use { out ->
+                out.write(jsonBody.toByteArray(Charsets.UTF_8))
+            }
             val code = conn.responseCode
             if (code !in 200..299) {
                 throw IllegalStateException("HTTP $code")
