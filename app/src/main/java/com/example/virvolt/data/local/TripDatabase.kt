@@ -9,6 +9,9 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "trips")
@@ -23,6 +26,18 @@ data class TripEntity(
     val startOdoRaw: Long?,
     val endOdoRaw: Long?,
     val deviceAddress: String
+)
+
+@Entity(tableName = "destinations")
+data class SavedDestinationEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val label: String,
+    val address: String,
+    val latitude: Double,
+    val longitude: Double,
+    val isFavorite: Boolean,
+    val lastUsedMs: Long,
+    val useCount: Int = 1
 )
 
 @Dao
@@ -40,13 +55,78 @@ interface TripDao {
     suspend fun deleteAll()
 }
 
-@Database(entities = [TripEntity::class], version = 1, exportSchema = false)
+@Dao
+interface DestinationDao {
+    @Query("SELECT * FROM destinations WHERE isFavorite = 1 ORDER BY label COLLATE NOCASE ASC")
+    fun observeFavorites(): Flow<List<SavedDestinationEntity>>
+
+    @Query("SELECT * FROM destinations WHERE isFavorite = 0 ORDER BY lastUsedMs DESC LIMIT :limit")
+    fun observeRecentHistory(limit: Int = 15): Flow<List<SavedDestinationEntity>>
+
+    @Query(
+        """
+        SELECT * FROM destinations
+        WHERE isFavorite = :isFavorite
+          AND latitude BETWEEN :minLat AND :maxLat
+          AND longitude BETWEEN :minLon AND :maxLon
+        LIMIT 1
+        """
+    )
+    suspend fun findNearby(
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double,
+        isFavorite: Boolean
+    ): SavedDestinationEntity?
+
+    @Query("SELECT * FROM destinations WHERE id = :id LIMIT 1")
+    suspend fun findById(id: Long): SavedDestinationEntity?
+
+    @Insert
+    suspend fun insert(destination: SavedDestinationEntity): Long
+
+    @Update
+    suspend fun update(destination: SavedDestinationEntity)
+
+    @Query("DELETE FROM destinations WHERE id = :id")
+    suspend fun deleteById(id: Long)
+
+    @Query("DELETE FROM destinations WHERE isFavorite = 0")
+    suspend fun clearHistory()
+}
+
+@Database(
+    entities = [TripEntity::class, SavedDestinationEntity::class],
+    version = 2,
+    exportSchema = false
+)
 abstract class VirvoltDatabase : RoomDatabase() {
     abstract fun tripDao(): TripDao
+    abstract fun destinationDao(): DestinationDao
 
     companion object {
         @Volatile
         private var instance: VirvoltDatabase? = null
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `destinations` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `label` TEXT NOT NULL,
+                        `address` TEXT NOT NULL,
+                        `latitude` REAL NOT NULL,
+                        `longitude` REAL NOT NULL,
+                        `isFavorite` INTEGER NOT NULL,
+                        `lastUsedMs` INTEGER NOT NULL,
+                        `useCount` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         fun getInstance(context: Context): VirvoltDatabase {
             return instance ?: synchronized(this) {
@@ -54,7 +134,10 @@ abstract class VirvoltDatabase : RoomDatabase() {
                     context.applicationContext,
                     VirvoltDatabase::class.java,
                     "virvolt_trips.db"
-                ).build().also { instance = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { instance = it }
             }
         }
     }

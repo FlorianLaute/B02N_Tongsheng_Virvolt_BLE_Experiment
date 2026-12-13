@@ -6,15 +6,21 @@ import android.view.MotionEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -34,6 +40,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.example.virvolt.ble.B02nNavIcon
 import com.example.virvolt.ble.ConnectionState
+import com.example.virvolt.data.local.SavedDestinationEntity
 import com.example.virvolt.navigation.CyclingProfile
 import com.example.virvolt.navigation.CyclingRoute
 import com.example.virvolt.navigation.GpsTrackState
@@ -47,6 +54,8 @@ import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.MapEventsOverlay
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 private val CYCLOSM_TILE_SOURCE = XYTileSource(
@@ -63,6 +72,14 @@ private val CYCLOSM_TILE_SOURCE = XYTileSource(
     "© OpenStreetMap contributors, CyclOSM"
 )
 
+private data class FavoriteDialogDraft(
+    val existingFavoriteId: Long? = null,
+    val initialLabel: String,
+    val address: String,
+    val latitude: Double,
+    val longitude: Double
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MapScreen(
@@ -73,17 +90,42 @@ fun MapScreen(
     val gps by viewModel.gpsState.collectAsState()
     val navUi by viewModel.navigationUi.collectAsState()
     val connectionState by viewModel.connectionState.collectAsState()
+    val favorites by viewModel.favoriteDestinations.collectAsState()
+    val recentHistory by viewModel.recentDestinations.collectAsState()
 
     val isBikeConnected = connectionState == ConnectionState.CONNECTED
     var addressQuery by remember { mutableStateOf("") }
     var useCyclOsmLayer by remember { mutableStateOf(true) }
     var followGps by remember { mutableStateOf(true) }
     var recenterTrigger by remember { mutableStateOf(0) }
+    var selectedPlacesTab by remember { mutableStateOf(0) } // 0 = Favoris, 1 = Historique
+    var favoriteDialogDraft by remember { mutableStateOf<FavoriteDialogDraft?>(null) }
 
     LaunchedEffect(Unit) {
         if (gps.hasPermission && !gps.isTracking) {
             viewModel.startGpsTracking()
         }
+    }
+
+    // Dialogue d'ajout / renommage de favori avec label personnalisé
+    favoriteDialogDraft?.let { draft ->
+        FavoriteLabelDialog(
+            draft = draft,
+            onDismiss = { favoriteDialogDraft = null },
+            onConfirm = { chosenLabel ->
+                if (draft.existingFavoriteId != null) {
+                    viewModel.renameFavoriteDestination(draft.existingFavoriteId, chosenLabel)
+                } else {
+                    viewModel.saveFavoriteDestination(
+                        label = chosenLabel,
+                        address = draft.address,
+                        latitude = draft.latitude,
+                        longitude = draft.longitude
+                    )
+                }
+                favoriteDialogDraft = null
+            }
+        )
     }
 
     Scaffold(
@@ -109,7 +151,7 @@ fun MapScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // 1. Recherche d'adresse + choix du profil vélo sécurisé + recalcul auto
+            // 1. Recherche d'adresse + raccourcis Favoris + profil vélo sécurisé + recalcul auto
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -154,6 +196,89 @@ fun MapScreen(
                                 )
                             } else {
                                 Icon(Icons.Default.Search, contentDescription = "Rechercher")
+                            }
+                        }
+                    }
+
+                    // Bandeau rapide Favoris (accès en 1 clic : Home, Work, etc. + bouton ajouter)
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        items(favorites, key = { it.id }) { fav ->
+                            AssistChip(
+                                onClick = {
+                                    addressQuery = fav.label
+                                    viewModel.navigateToSavedDestination(fav)
+                                },
+                                label = {
+                                    Text(
+                                        text = fav.label,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Star,
+                                        contentDescription = null,
+                                        tint = Color(0xFFFBBF24),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            )
+                        }
+
+                        // Bouton pour sauvegarder la destination active en favori
+                        val activeDest = navUi.selectedDestination
+                        if (activeDest != null) {
+                            item(key = "add_dest_fav") {
+                                AssistChip(
+                                    onClick = {
+                                        favoriteDialogDraft = FavoriteDialogDraft(
+                                            initialLabel = activeDest.shortName,
+                                            address = activeDest.displayName,
+                                            latitude = activeDest.latitude,
+                                            longitude = activeDest.longitude
+                                        )
+                                    },
+                                    label = { Text("+ Favori") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Add,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                )
+                            }
+                        }
+
+                        // Bouton pour sauvegarder sa position GPS actuelle (ex. Home / Work)
+                        val curLat = gps.latitude
+                        val curLon = gps.longitude
+                        if (curLat != null && curLon != null) {
+                            item(key = "add_gps_fav") {
+                                AssistChip(
+                                    onClick = {
+                                        favoriteDialogDraft = FavoriteDialogDraft(
+                                            initialLabel = "Home",
+                                            address = String.format(Locale.US, "Position GPS (%.5f, %.5f)", curLat, curLon),
+                                            latitude = curLat,
+                                            longitude = curLon
+                                        )
+                                    },
+                                    label = { Text("+ Position actuelle") },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.LocationOn,
+                                            contentDescription = null,
+                                            tint = Color(0xFF4ADE80),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                )
                             }
                         }
                     }
@@ -205,7 +330,7 @@ fun MapScreen(
                         )
                     }
 
-                    // Liste de suggestions d'adresses
+                    // Liste de suggestions d'adresses (Nominatim)
                     if (navUi.suggestions.isNotEmpty()) {
                         Divider(color = Color(0xFF334155))
                         navUi.suggestions.forEach { place ->
@@ -239,6 +364,22 @@ fun MapScreen(
                                         maxLines = 2
                                     )
                                 }
+                                IconButton(
+                                    onClick = {
+                                        favoriteDialogDraft = FavoriteDialogDraft(
+                                            initialLabel = place.shortName,
+                                            address = place.displayName,
+                                            latitude = place.latitude,
+                                            longitude = place.longitude
+                                        )
+                                    }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Star,
+                                        contentDescription = "Ajouter aux favoris",
+                                        tint = Color(0xFFFBBF24)
+                                    )
+                                }
                             }
                             Divider(color = Color(0xFF1E293B))
                         }
@@ -269,7 +410,6 @@ fun MapScreen(
                         modifier = Modifier.fillMaxSize()
                     )
 
-                    // Bouton de bascule CyclOSM (pistes vélo) / OSM Standard
                     FilledTonalButton(
                         onClick = { useCyclOsmLayer = !useCyclOsmLayer },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
@@ -284,7 +424,6 @@ fun MapScreen(
                         )
                     }
 
-                    // Bouton Recentrer GPS
                     SmallFloatingActionButton(
                         onClick = {
                             followGps = true
@@ -305,7 +444,6 @@ fun MapScreen(
                         )
                     }
 
-                    // Attribution OSM / CyclOSM discrète
                     Surface(
                         color = Color(0xAA0F172A),
                         shape = MaterialTheme.shapes.extraSmall,
@@ -439,7 +577,7 @@ fun MapScreen(
                             color = Color.White
                         )
                         Text(
-                            text = "Choisis une destination (adresse ou appui long sur la carte) pour tracer un parcours vélo sécurisé, ou envoie une flèche de test.",
+                            text = "Choisis une destination (adresse, favori, historique ou appui long sur la carte) pour tracer un parcours vélo sécurisé.",
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFF94A3B8)
                         )
@@ -474,7 +612,115 @@ fun MapScreen(
                 }
             }
 
-            // 4. Statut GPS
+            // 4. Favoris & Historique des destinations (Room)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = selectedPlacesTab == 0,
+                            onClick = { selectedPlacesTab = 0 },
+                            label = { Text("Favoris (${favorites.size})", fontSize = 12.sp) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Star,
+                                    contentDescription = null,
+                                    tint = Color(0xFFFBBF24),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilterChip(
+                            selected = selectedPlacesTab == 1,
+                            onClick = { selectedPlacesTab = 1 },
+                            label = { Text("Historique (${recentHistory.size})", fontSize = 12.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    if (selectedPlacesTab == 0) {
+                        if (favorites.isEmpty()) {
+                            Text(
+                                text = "Aucun favori enregistré. Recherche une adresse ou clique sur « + Position actuelle » ci-dessus pour enregistrer Home, Work, etc.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF94A3B8)
+                            )
+                        } else {
+                            favorites.forEach { fav ->
+                                SavedDestinationRow(
+                                    item = fav,
+                                    isFavorite = true,
+                                    onNavigate = {
+                                        addressQuery = fav.label
+                                        viewModel.navigateToSavedDestination(fav)
+                                    },
+                                    onPrimaryAction = {
+                                        favoriteDialogDraft = FavoriteDialogDraft(
+                                            existingFavoriteId = fav.id,
+                                            initialLabel = fav.label,
+                                            address = fav.address,
+                                            latitude = fav.latitude,
+                                            longitude = fav.longitude
+                                        )
+                                    },
+                                    onDelete = { viewModel.deleteSavedDestination(fav.id) }
+                                )
+                                Divider(color = Color(0xFF1E293B))
+                            }
+                        }
+                    } else {
+                        if (recentHistory.isEmpty()) {
+                            Text(
+                                text = "Aucune destination récente pour l'instant.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF94A3B8)
+                            )
+                        } else {
+                            recentHistory.forEach { hist ->
+                                SavedDestinationRow(
+                                    item = hist,
+                                    isFavorite = false,
+                                    onNavigate = {
+                                        addressQuery = hist.label
+                                        viewModel.navigateToSavedDestination(hist)
+                                    },
+                                    onPrimaryAction = {
+                                        favoriteDialogDraft = FavoriteDialogDraft(
+                                            initialLabel = hist.label,
+                                            address = hist.address,
+                                            latitude = hist.latitude,
+                                            longitude = hist.longitude
+                                        )
+                                    },
+                                    onDelete = { viewModel.deleteSavedDestination(hist.id) }
+                                )
+                                Divider(color = Color(0xFF1E293B))
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                TextButton(onClick = { viewModel.clearDestinationHistory() }) {
+                                    Text("Vider l'historique", color = Color(0xFFF87171))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Statut GPS
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -522,7 +768,7 @@ fun MapScreen(
                 }
             }
 
-            // 5. Étapes détaillées
+            // 6. Étapes détaillées
             val route = navUi.route
             if (route != null) {
                 Card(
@@ -579,6 +825,138 @@ fun MapScreen(
             }
         }
     }
+}
+
+@Composable
+private fun SavedDestinationRow(
+    item: SavedDestinationEntity,
+    isFavorite: Boolean,
+    onNavigate: () -> Unit,
+    onPrimaryAction: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val dateFormat = remember { SimpleDateFormat("dd/MM HH:mm", Locale.FRANCE) }
+    val dateLabel = remember(item.lastUsedMs) { dateFormat.format(Date(item.lastUsedMs)) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onNavigate)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Icon(
+            imageVector = if (isFavorite) Icons.Default.Star else Icons.Default.LocationOn,
+            contentDescription = null,
+            tint = if (isFavorite) Color(0xFFFBBF24) else MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(20.dp)
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = item.label,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = item.address,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFF94A3B8),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!isFavorite) {
+                Text(
+                    text = "$dateLabel · ${item.useCount}×",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF64748B)
+                )
+            }
+        }
+        IconButton(onClick = onPrimaryAction) {
+            Icon(
+                imageVector = if (isFavorite) Icons.Default.Edit else Icons.Default.Star,
+                contentDescription = if (isFavorite) "Renommer" else "Passer en favori",
+                tint = if (isFavorite) Color(0xFF94A3B8) else Color(0xFFFBBF24)
+            )
+        }
+        IconButton(onClick = onDelete) {
+            Icon(
+                imageVector = Icons.Default.Delete,
+                contentDescription = "Supprimer",
+                tint = Color(0xFFF87171)
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FavoriteLabelDialog(
+    draft: FavoriteDialogDraft,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var labelText by remember(draft) { mutableStateOf(draft.initialLabel) }
+    val presets = listOf("Home", "Work", "Famille", "Courses", "Sport")
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (draft.existingFavoriteId != null) {
+                    "Renommer le favori"
+                } else {
+                    "Enregistrer en favori"
+                }
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = draft.address,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF94A3B8),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(presets) { preset ->
+                        FilterChip(
+                            selected = labelText.equals(preset, ignoreCase = true),
+                            onClick = { labelText = preset },
+                            label = { Text(preset, fontSize = 12.sp) }
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = labelText,
+                    onValueChange = { labelText = it },
+                    label = { Text("Nom personnalisé") },
+                    placeholder = { Text("Home, Work, Gare, ...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(labelText) },
+                enabled = labelText.isNotBlank()
+            ) {
+                Text("Enregistrer")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Annuler")
+            }
+        }
+    )
 }
 
 @SuppressLint("ClickableViewAccessibility")
@@ -641,13 +1019,21 @@ private fun InteractiveOsmMap(
         Marker(mapView).apply {
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
             title = "Ma position"
-            icon = createCircleDrawable(fillColor = Color(0xFF2563EB).toArgb(), strokeColor = android.graphics.Color.WHITE, sizePx = 34)
+            icon = createCircleDrawable(
+                fillColor = Color(0xFF2563EB).toArgb(),
+                strokeColor = android.graphics.Color.WHITE,
+                sizePx = 34
+            )
         }
     }
     val destinationMarker = remember {
         Marker(mapView).apply {
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-            icon = createCircleDrawable(fillColor = Color(0xFFEF4444).toArgb(), strokeColor = android.graphics.Color.WHITE, sizePx = 38)
+            icon = createCircleDrawable(
+                fillColor = Color(0xFFEF4444).toArgb(),
+                strokeColor = android.graphics.Color.WHITE,
+                sizePx = 38
+            )
         }
     }
     val mapEventsOverlay = remember {
@@ -683,13 +1069,11 @@ private fun InteractiveOsmMap(
         }
     }
 
-    // Changement de couche CyclOSM <-> OSM Standard
     LaunchedEffect(useCyclOsm) {
         mapView.setTileSource(if (useCyclOsm) CYCLOSM_TILE_SOURCE else TileSourceFactory.MAPNIK)
         mapView.invalidate()
     }
 
-    // Centrage manuel quand l'utilisateur appuie sur le bouton GPS
     LaunchedEffect(recenterTrigger) {
         if (recenterTrigger > 0 && gps.latitude != null && gps.longitude != null) {
             mapView.controller.animateTo(GeoPoint(gps.latitude, gps.longitude), 16.5, 400L)
@@ -703,7 +1087,6 @@ private fun InteractiveOsmMap(
             view.overlays.clear()
             view.overlays.add(mapEventsOverlay)
 
-            // Polyligne d'itinéraire calculé
             if (route != null && route.geometry.size >= 2) {
                 val geoPoints = route.geometry.map { GeoPoint(it.latitude, it.longitude) }
                 routePolyline.setPoints(geoPoints)
@@ -724,13 +1107,11 @@ private fun InteractiveOsmMap(
                 lastFittedRouteRef = null
             }
 
-            // Tracé GPS parcouru
             if (gps.trackPoints.size >= 2) {
                 trackPolyline.setPoints(gps.trackPoints.map { GeoPoint(it.latitude, it.longitude) })
                 view.overlays.add(trackPolyline)
             }
 
-            // Marqueur destination
             val destPt = route?.destinationPoint ?: gps.targetWaypoint
             if (destPt != null) {
                 destinationMarker.position = GeoPoint(destPt.latitude, destPt.longitude)
@@ -738,7 +1119,6 @@ private fun InteractiveOsmMap(
                 view.overlays.add(destinationMarker)
             }
 
-            // Marqueur position courante + suivi auto
             if (gps.latitude != null && gps.longitude != null) {
                 val currentGeo = GeoPoint(gps.latitude, gps.longitude)
                 userMarker.position = currentGeo

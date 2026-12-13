@@ -20,6 +20,7 @@ Application Android open-source (Kotlin + Jetpack Compose) permettant de communi
   - Recherche d'adresse gratuite via **OpenStreetMap Nominatim**.
   - Calcul d'itinéraire vélo **sécurisé** via **Valhalla OSM** (profil *Sécurisé* privilégiant pistes cyclables, voies vertes et rues calmes, avec choix *Équilibré* / *Direct* et fallback **OSRM Cycling**).
   - **Recalcul automatique d'itinéraire** en cas de sortie de route (> 45 m), avec mise à jour immédiate sur la carte et sur l'écran B02N (`DST=0xF1`, `CMD=0x03`).
+  - **Destinations favorites (labels personnalisés : Home, Work, etc.) et historique récent** sauvegardés localement en base Room, accessibles en 1 clic.
 - **Enregistrement et historique des trajets (Room)** :
   - Sauvegarde locale de la durée, distance, vitesse moyenne/max et delta ODO brut.
 - **Outils avancés (onglet Réglages)** :

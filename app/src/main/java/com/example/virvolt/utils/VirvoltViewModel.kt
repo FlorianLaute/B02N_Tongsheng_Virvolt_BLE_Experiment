@@ -13,6 +13,7 @@ import com.example.virvolt.ble.DisplayRegisters
 import com.example.virvolt.ble.ScannedBleDevice
 import com.example.virvolt.ble.TelemetryDecoder
 import com.example.virvolt.ble.VirvoltClient
+import com.example.virvolt.data.local.SavedDestinationEntity
 import com.example.virvolt.data.local.TripEntity
 import com.example.virvolt.navigation.CyclingProfile
 import com.example.virvolt.navigation.CyclingRoute
@@ -71,6 +72,7 @@ class VirvoltViewModel(
 
     private val prefs = app.devicePreferences
     private val tripDao = app.database.tripDao()
+    private val destinationDao = app.database.destinationDao()
     private val bleScanner = app.bleScanner
     private val gpsTracker = app.gpsTracker
 
@@ -155,6 +157,20 @@ class VirvoltViewModel(
 
     // --- GPS / Navigation ---
     val gpsState: StateFlow<GpsTrackState> = gpsTracker.state
+
+    val favoriteDestinations: StateFlow<List<SavedDestinationEntity>> =
+        destinationDao.observeFavorites().stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = emptyList()
+        )
+
+    val recentDestinations: StateFlow<List<SavedDestinationEntity>> =
+        destinationDao.observeRecentHistory(15).stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = emptyList()
+        )
 
     private val _navigationUi = MutableStateFlow(NavigationUiState())
     val navigationUi: StateFlow<NavigationUiState> = _navigationUi.asStateFlow()
@@ -648,6 +664,7 @@ class VirvoltViewModel(
 
         gpsTracker.setTargetWaypoint(place.shortName, place.latitude, place.longitude)
         consecutiveOffRouteCount = 0
+        recordDestinationUsage(place)
 
         val currentLat = gpsState.value.latitude
         val currentLon = gpsState.value.longitude
@@ -918,6 +935,144 @@ class VirvoltViewModel(
             selectedProfile = _navigationUi.value.selectedProfile,
             autoRerouteEnabled = _navigationUi.value.autoRerouteEnabled
         )
+    }
+
+    // --- Historique & Favoris de destinations (Room) ---
+
+    fun navigateToSavedDestination(destination: SavedDestinationEntity) {
+        selectDestinationAndComputeRoute(
+            PlaceSuggestion(
+                displayName = destination.address,
+                shortName = destination.label,
+                latitude = destination.latitude,
+                longitude = destination.longitude
+            )
+        )
+    }
+
+    fun saveFavoriteDestination(
+        label: String,
+        address: String,
+        latitude: Double,
+        longitude: Double
+    ) {
+        val cleanLabel = label.trim()
+        if (cleanLabel.isEmpty()) return
+        val cleanAddress = address.trim().ifEmpty {
+            String.format(Locale.US, "%.5f, %.5f", latitude, longitude)
+        }
+
+        viewModelScope.launch {
+            val delta = 0.00045 // ~50 m
+            val existingFav = destinationDao.findNearby(
+                minLat = latitude - delta,
+                maxLat = latitude + delta,
+                minLon = longitude - delta,
+                maxLon = longitude + delta,
+                isFavorite = true
+            )
+            val now = System.currentTimeMillis()
+            if (existingFav != null) {
+                destinationDao.update(
+                    existingFav.copy(
+                        label = cleanLabel,
+                        address = cleanAddress,
+                        lastUsedMs = now
+                    )
+                )
+            } else {
+                destinationDao.insert(
+                    SavedDestinationEntity(
+                        label = cleanLabel,
+                        address = cleanAddress,
+                        latitude = latitude,
+                        longitude = longitude,
+                        isFavorite = true,
+                        lastUsedMs = now,
+                        useCount = 1
+                    )
+                )
+            }
+            _navigationUi.value = _navigationUi.value.copy(
+                statusMessage = "Favori « $cleanLabel » enregistré"
+            )
+        }
+    }
+
+    fun renameFavoriteDestination(id: Long, newLabel: String) {
+        val cleanLabel = newLabel.trim()
+        if (cleanLabel.isEmpty()) return
+        viewModelScope.launch {
+            val existing = destinationDao.findById(id) ?: return@launch
+            destinationDao.update(existing.copy(label = cleanLabel))
+        }
+    }
+
+    fun deleteSavedDestination(id: Long) {
+        viewModelScope.launch {
+            destinationDao.deleteById(id)
+        }
+    }
+
+    fun clearDestinationHistory() {
+        viewModelScope.launch {
+            destinationDao.clearHistory()
+        }
+    }
+
+    private fun recordDestinationUsage(place: PlaceSuggestion) {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val delta = 0.00045 // ~50 m
+
+            // Si c'est déjà un favori, mettre à jour sa date et son compteur
+            val existingFav = destinationDao.findNearby(
+                minLat = place.latitude - delta,
+                maxLat = place.latitude + delta,
+                minLon = place.longitude - delta,
+                maxLon = place.longitude + delta,
+                isFavorite = true
+            )
+            if (existingFav != null) {
+                destinationDao.update(
+                    existingFav.copy(
+                        lastUsedMs = now,
+                        useCount = existingFav.useCount + 1
+                    )
+                )
+            }
+
+            // Mettre à jour ou insérer dans l'historique récent
+            val existingHist = destinationDao.findNearby(
+                minLat = place.latitude - delta,
+                maxLat = place.latitude + delta,
+                minLon = place.longitude - delta,
+                maxLon = place.longitude + delta,
+                isFavorite = false
+            )
+            if (existingHist != null) {
+                destinationDao.update(
+                    existingHist.copy(
+                        label = place.shortName,
+                        address = place.displayName,
+                        lastUsedMs = now,
+                        useCount = existingHist.useCount + 1
+                    )
+                )
+            } else {
+                destinationDao.insert(
+                    SavedDestinationEntity(
+                        label = place.shortName,
+                        address = place.displayName,
+                        latitude = place.latitude,
+                        longitude = place.longitude,
+                        isFavorite = false,
+                        lastUsedMs = now,
+                        useCount = 1
+                    )
+                )
+            }
+        }
     }
 
     override fun onCleared() {
