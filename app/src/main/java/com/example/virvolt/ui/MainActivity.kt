@@ -44,7 +44,7 @@ class MainActivity : ComponentActivity() {
         requestRequiredPermissions()
 
         val app = application as VirvoltApplication
-        val factory = VirvoltViewModelFactory(app, this)
+        val factory = VirvoltViewModelFactory(app)
         viewModel = ViewModelProvider(this, factory)[VirvoltViewModel::class.java]
 
         val virvoltDarkColors = darkColorScheme(

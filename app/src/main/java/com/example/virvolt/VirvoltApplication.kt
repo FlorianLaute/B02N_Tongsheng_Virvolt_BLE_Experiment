@@ -4,7 +4,6 @@ import android.app.Application
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.util.Log
-import androidx.lifecycle.LifecycleOwner
 import com.example.virvolt.ble.BleScanner
 import com.example.virvolt.ble.VirvoltClient
 import com.example.virvolt.data.local.DevicePreferences
@@ -48,7 +47,7 @@ class VirvoltApplication : Application() {
     /**
      * Retourne ou crée le VirvoltClient pour l'adresse MAC demandée
      */
-    fun getOrCreateClient(address: String, lifecycleOwner: LifecycleOwner): VirvoltClient? {
+    fun getOrCreateClient(address: String): VirvoltClient? {
         val normalized = address.trim().uppercase()
         if (normalized.isEmpty()) return null
 
@@ -67,13 +66,13 @@ class VirvoltApplication : Application() {
             return null
         }
 
-        return getClient(device, lifecycleOwner)
+        return getClient(device)
     }
 
     /**
      * Get or create VirvoltClient
      */
-    fun getClient(device: BluetoothDevice, lifecycleOwner: LifecycleOwner): VirvoltClient {
+    fun getClient(device: BluetoothDevice): VirvoltClient {
         val current = virvoltClient
         if (current != null && !current.deviceAddress.equals(device.address, ignoreCase = true)) {
             current.disconnect()
@@ -82,7 +81,7 @@ class VirvoltApplication : Application() {
         if (virvoltClient == null) {
             virvoltClient = VirvoltClient(
                 bluetoothDevice = device,
-                lifecycleOwner = lifecycleOwner,
+                context = applicationContext,
                 aesKey = aesKey,
                 autoReconnectEnabled = devicePreferences.autoReconnect
             )

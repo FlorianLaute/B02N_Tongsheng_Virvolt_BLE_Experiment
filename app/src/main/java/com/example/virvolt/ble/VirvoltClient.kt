@@ -15,8 +15,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleOwner
 import com.example.virvolt.models.TelemetryData
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -46,10 +44,12 @@ import javax.crypto.spec.SecretKeySpec
  */
 class VirvoltClient(
     private val bluetoothDevice: BluetoothDevice,
-    private val lifecycleOwner: LifecycleOwner,
+    context: Context,
     private val aesKey: ByteArray,
     @Volatile var autoReconnectEnabled: Boolean = true
 ) {
+
+    private val appContext: Context = context.applicationContext
 
     companion object {
         private const val TAG = "VirvoltClient"
@@ -173,19 +173,7 @@ class VirvoltClient(
             Log.i(TAG, "Connexion au Virvolt (${bluetoothDevice.address}) en cours...")
             _statusMessage.value = "Vérification Bluetooth..."
 
-            if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.CREATED)) {
-                Log.e(TAG, "Lifecycle non prêt")
-                _statusMessage.value = "Erreur : Lifecycle non prêt"
-                _connectionState.value = ConnectionState.ERROR
-                return false
-            }
-
-            val context = (lifecycleOwner as? Context)?.applicationContext ?: run {
-                Log.e(TAG, "Contexte indisponible depuis LifecycleOwner")
-                _statusMessage.value = "Erreur : contexte indisponible"
-                _connectionState.value = ConnectionState.ERROR
-                return false
-            }
+            val context = appContext
 
             if (!hasBluetoothConnectPermission(context)) {
                 Log.e(TAG, "Permission BLUETOOTH_CONNECT manquante")

@@ -2,7 +2,6 @@ package com.example.virvolt.utils
 
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.viewModelScope
 import com.example.virvolt.VirvoltApplication
 import com.example.virvolt.ble.B02nNavIcon
@@ -56,8 +55,7 @@ data class ActiveTripState(
  * ViewModel central de l'application Virvolt 900 B02N
  */
 class VirvoltViewModel(
-    private val app: VirvoltApplication,
-    private val lifecycleOwner: LifecycleOwner
+    private val app: VirvoltApplication
 ) : AndroidViewModel(app) {
 
     companion object {
@@ -224,7 +222,7 @@ class VirvoltViewModel(
             _rssi.value = null
             return
         }
-        val client = app.getOrCreateClient(address, lifecycleOwner)
+        val client = app.getOrCreateClient(address)
         virvoltClient = client
 
         if (client == null) {
@@ -269,7 +267,7 @@ class VirvoltViewModel(
     // --- Connexion BLE ---
 
     fun connect() {
-        val client = virvoltClient ?: app.getOrCreateClient(_selectedDeviceAddress.value, lifecycleOwner)
+        val client = virvoltClient ?: app.getOrCreateClient(_selectedDeviceAddress.value)
             ?.also { attachClientForAddress(_selectedDeviceAddress.value) }
 
         if (client == null) {
