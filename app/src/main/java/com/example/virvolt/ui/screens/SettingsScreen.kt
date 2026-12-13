@@ -5,6 +5,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.*
@@ -18,6 +20,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.virvolt.ble.ConnectionState
 import com.example.virvolt.ble.DisplayRegisterEntry
+import com.example.virvolt.data.local.BikeProfileEntity
 import com.example.virvolt.utils.VirvoltViewModel
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -41,6 +44,8 @@ fun SettingsScreen(
     val odoScale by viewModel.odoScaleFactor.collectAsState()
     val tripScale by viewModel.tripScaleFactor.collectAsState()
     val selectedAddress by viewModel.selectedDeviceAddress.collectAsState()
+    val bikeProfiles by viewModel.bikeProfiles.collectAsState()
+    var editingBikeProfile by remember { mutableStateOf<BikeProfileEntity?>(null) }
 
     val isConnected = connectionState == ConnectionState.CONNECTED
 
@@ -49,6 +54,67 @@ fun SettingsScreen(
     var headlightOffsetText by remember(headlightOffset) { mutableStateOf(headlightOffset.toString()) }
     var probeOffsetText by remember { mutableStateOf("51") }
     var probeValueText by remember { mutableStateOf("1") }
+
+    // Dialogue d'édition d'un profil vélo (nom + taille de roue)
+    editingBikeProfile?.let { profile ->
+        var nameInput by remember(profile) { mutableStateOf(profile.displayName) }
+        var wheelInput by remember(profile) { mutableStateOf(profile.wheelDiameterInches.toString()) }
+        AlertDialog(
+            onDismissRequest = { editingBikeProfile = null },
+            title = { Text("Modifier le profil vélo") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "MAC : ${profile.macAddress}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF94A3B8)
+                    )
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        label = { Text("Nom du vélo") },
+                        placeholder = { Text("Vélo Florian, Vélo Madame...") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = wheelInput,
+                        onValueChange = { wheelInput = it },
+                        label = { Text("Taille de roue (pouces)") },
+                        placeholder = { Text("27.5") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.saveBikeProfile(
+                            macAddress = profile.macAddress,
+                            displayName = nameInput,
+                            wheelDiameterInches = wheelInput.replace(',', '.').toFloatOrNull()
+                                ?: profile.wheelDiameterInches,
+                            odoScale = profile.odoScaleFactor,
+                            tripScale = profile.tripScaleFactor,
+                            headlightOffset = profile.headlightOffset
+                        )
+                        editingBikeProfile = null
+                    },
+                    enabled = nameInput.isNotBlank()
+                ) {
+                    Text("Enregistrer")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingBikeProfile = null }) {
+                    Text("Annuler")
+                }
+            }
+        )
+    }
 
     Scaffold(
         topBar = {
@@ -125,6 +191,86 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Inspecteur télémétrie (trames brutes)")
+                    }
+                }
+            }
+
+            // Profils multi-vélos
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Profils multi-vélos (${bikeProfiles.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Chaque vélo conserve son nom, sa taille de roue, ses coefficients ODO/Trip et ses statistiques de trajets séparées.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF94A3B8)
+                    )
+                    if (bikeProfiles.isEmpty()) {
+                        Text(
+                            text = "Appaire un vélo via QR code ou le scanner BLE pour créer son profil.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF94A3B8)
+                        )
+                    } else {
+                        bikeProfiles.forEach { profile ->
+                            val isActive = profile.macAddress.equals(selectedAddress, ignoreCase = true)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isActive) "${profile.displayName} (actif)" else profile.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isActive) Color(0xFF4ADE80) else MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "${profile.macAddress} · ${profile.wheelDiameterInches}\"",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = Color(0xFF94A3B8)
+                                    )
+                                }
+                                if (!isActive) {
+                                    TextButton(
+                                        onClick = { viewModel.switchToBikeProfile(profile, connectImmediately = true) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Activer")
+                                    }
+                                }
+                                IconButton(onClick = { editingBikeProfile = profile }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = "Renommer le vélo",
+                                        tint = Color(0xFF94A3B8)
+                                    )
+                                }
+                                if (!isActive) {
+                                    IconButton(onClick = { viewModel.deleteBikeProfile(profile.macAddress) }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Supprimer profil",
+                                            tint = Color(0xFFF87171)
+                                        )
+                                    }
+                                }
+                            }
+                            Divider(color = Color(0xFF1E293B))
+                        }
                     }
                 }
             }

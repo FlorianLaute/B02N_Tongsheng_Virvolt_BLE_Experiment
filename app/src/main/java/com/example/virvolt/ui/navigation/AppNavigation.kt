@@ -15,16 +15,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.navigation.NavType
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import com.example.virvolt.ui.screens.DashboardScreen
 import com.example.virvolt.ui.screens.MapScreen
 import com.example.virvolt.ui.screens.ScanScreen
 import com.example.virvolt.ui.screens.SettingsScreen
 import com.example.virvolt.ui.screens.TelemetryInspectorScreen
+import com.example.virvolt.ui.screens.TripDetailScreen
 import com.example.virvolt.ui.screens.TripsScreen
 import com.example.virvolt.utils.VirvoltViewModel
 
@@ -121,7 +124,33 @@ fun AppNavigation(
             }
 
             composable(route = "trips") {
-                TripsScreen(viewModel = viewModel)
+                TripsScreen(
+                    viewModel = viewModel,
+                    onOpenTripDetail = { tripId ->
+                        navController.navigate("trip_detail/$tripId")
+                    }
+                )
+            }
+
+            composable(
+                route = "trip_detail/{tripId}",
+                arguments = listOf(navArgument("tripId") { type = NavType.LongType })
+            ) { entry ->
+                val tripId = entry.arguments?.getLong("tripId") ?: -1L
+                TripDetailScreen(
+                    tripId = tripId,
+                    viewModel = viewModel,
+                    onBack = { navController.popBackStack() },
+                    onOpenOnMap = {
+                        navController.navigate("map") {
+                            popUpTo(navController.graph.findStartDestination().id) {
+                                saveState = true
+                            }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    }
+                )
             }
 
             composable(route = "settings") {

@@ -25,6 +25,8 @@ data class DecodedTelemetry(
     val pasLevel: Int? = null,
     val maxPasLevel: Int? = null,
     val headlightOn: Boolean? = null,
+    val faultCode: Int = 0,
+    val activeFault: BikeFaultInfo? = null,
     val rawOdometer: Long? = null,
     val odometerKm: Float? = null,
     val rawTripCounter: Int? = null,
@@ -105,11 +107,15 @@ class TelemetryDecoder(
         var pasLevel = current.pasLevel
         var maxPasLevel = current.maxPasLevel
         var headlightOn = current.headlightOn
+        var faultCode = current.faultCode
         var rawOdometer = current.rawOdometer
         var rawTrip = current.rawTripCounter
 
         when (data.id) {
             1 -> {
+                if (payload.isNotEmpty()) {
+                    faultCode = payload[0].toInt() and 0xFF
+                }
                 if (payload.size >= 5) {
                     headlightOn = (payload[4].toInt() and 0xFF) != 0
                 }
@@ -154,6 +160,8 @@ class TelemetryDecoder(
             pasLevel = pasLevel,
             maxPasLevel = maxPasLevel,
             headlightOn = headlightOn,
+            faultCode = faultCode,
+            activeFault = B02nFaultDecoder.decode(faultCode),
             rawOdometer = rawOdometer,
             odometerKm = rawOdometer?.let { it * odoScaleFactor },
             rawTripCounter = rawTrip,

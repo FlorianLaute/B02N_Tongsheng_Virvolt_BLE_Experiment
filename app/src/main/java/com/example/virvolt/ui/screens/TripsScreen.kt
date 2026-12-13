@@ -2,8 +2,10 @@ package com.example.virvolt.ui.screens
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
@@ -18,6 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.virvolt.data.local.TripEntity
 import com.example.virvolt.utils.VirvoltViewModel
 import java.text.SimpleDateFormat
@@ -28,12 +31,15 @@ import java.util.Locale
 @Composable
 fun TripsScreen(
     viewModel: VirvoltViewModel,
+    onOpenTripDetail: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val trips by viewModel.trips.collectAsState()
+    val bikeProfiles by viewModel.bikeProfiles.collectAsState()
     val activeTrip by viewModel.activeTrip.collectAsState()
 
+    var selectedBikeMacFilter by remember { mutableStateOf<String?>(null) } // null = Tous
     var pendingExportTrip by remember { mutableStateOf<TripEntity?>(null) }
     var exportMessage by remember { mutableStateOf<String?>(null) }
 
@@ -55,9 +61,18 @@ fun TripsScreen(
         }
     }
 
-    val totalDistance = remember(trips) { trips.sumOf { it.distanceKm.toDouble() }.toFloat() }
-    val totalDurationSec = remember(trips) { trips.sumOf { it.durationSec } }
-    val bestMaxSpeed = remember(trips) { trips.maxOfOrNull { it.maxSpeedKmh } ?: 0f }
+    val bikeNameByMac = remember(bikeProfiles) {
+        bikeProfiles.associate { it.macAddress.uppercase() to it.displayName }
+    }
+
+    val filteredTrips = remember(trips, selectedBikeMacFilter) {
+        val filter = selectedBikeMacFilter
+        if (filter == null) trips else trips.filter { it.deviceAddress.equals(filter, ignoreCase = true) }
+    }
+
+    val totalDistance = remember(filteredTrips) { filteredTrips.sumOf { it.distanceKm.toDouble() }.toFloat() }
+    val totalDurationSec = remember(filteredTrips) { filteredTrips.sumOf { it.durationSec } }
+    val bestMaxSpeed = remember(filteredTrips) { filteredTrips.maxOfOrNull { it.maxSpeedKmh } ?: 0f }
 
     Scaffold(
         topBar = {
@@ -95,7 +110,31 @@ fun TripsScreen(
                 }
             }
 
-            // Statistiques globales Room
+            // Filtre par vélo si plusieurs profils enregistrés
+            if (bikeProfiles.size >= 2) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    item(key = "all_bikes") {
+                        FilterChip(
+                            selected = selectedBikeMacFilter == null,
+                            onClick = { selectedBikeMacFilter = null },
+                            label = { Text("Tous (${trips.size})", fontSize = 12.sp) }
+                        )
+                    }
+                    items(bikeProfiles, key = { it.macAddress }) { profile ->
+                        val count = trips.count { it.deviceAddress.equals(profile.macAddress, ignoreCase = true) }
+                        FilterChip(
+                            selected = selectedBikeMacFilter.equals(profile.macAddress, ignoreCase = true),
+                            onClick = { selectedBikeMacFilter = profile.macAddress },
+                            label = { Text("${profile.displayName} ($count)", fontSize = 12.sp) }
+                        )
+                    }
+                }
+            }
+
+            // Statistiques globales Room (filtrées par vélo)
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -106,7 +145,7 @@ fun TripsScreen(
                         .padding(16.dp),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    SummaryStat("TRAJETS", trips.size.toString())
+                    SummaryStat("TRAJETS", filteredTrips.size.toString())
                     SummaryStat("DISTANCE", String.format(Locale.US, "%.1f km", totalDistance))
                     SummaryStat("DURÉE", formatTripDuration(totalDurationSec))
                     SummaryStat("V. MAX", String.format(Locale.US, "%.1f", bestMaxSpeed))
@@ -137,7 +176,7 @@ fun TripsScreen(
                             text = if (activeTrip.isRecording) {
                                 "${formatTripDuration(activeTrip.elapsedSec)} · ${String.format(Locale.US, "%.2f km", activeTrip.distanceKm)} · max ${String.format(Locale.US, "%.1f km/h", activeTrip.maxSpeedKmh)}"
                             } else {
-                                "Sauvegarde locale + trace GPS exportable en GPX"
+                                "Touche un trajet pour voir sa carte, ses courbes et ses niveaux PAS"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFFCBD5E1)
@@ -160,7 +199,7 @@ fun TripsScreen(
                 }
             }
 
-            if (trips.isEmpty()) {
+            if (filteredTrips.isEmpty()) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -168,7 +207,11 @@ fun TripsScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "Aucun trajet enregistré pour l'instant.\nLance un enregistrement depuis le tableau de bord ou roule avec le démarrage auto.",
+                        text = if (trips.isEmpty()) {
+                            "Aucun trajet enregistré pour l'instant.\nLance un enregistrement depuis le tableau de bord ou roule avec le démarrage auto."
+                        } else {
+                            "Aucun trajet enregistré pour ce vélo."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = Color(0xFF94A3B8)
                     )
@@ -180,9 +223,12 @@ fun TripsScreen(
                         .weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(trips, key = { it.id }) { trip ->
+                    items(filteredTrips, key = { it.id }) { trip ->
+                        val bikeName = bikeNameByMac[trip.deviceAddress.uppercase()]
                         TripCard(
                             trip = trip,
+                            bikeName = bikeName,
+                            onClick = { onOpenTripDetail(trip.id) },
                             onExportGpx = {
                                 pendingExportTrip = trip
                                 val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US)
@@ -218,6 +264,8 @@ private fun SummaryStat(label: String, value: String) {
 @Composable
 private fun TripCard(
     trip: TripEntity,
+    bikeName: String?,
+    onClick: () -> Unit,
     onExportGpx: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -226,7 +274,9 @@ private fun TripCard(
     val hasGpxTrack = trip.trackJson.isNotBlank()
 
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
     ) {
         Row(
@@ -240,11 +290,23 @@ private fun TripCard(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Text(
-                    text = dateText,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = dateText,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (!bikeName.isNullOrBlank()) {
+                        Text(
+                            text = "· $bikeName",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF38BDF8)
+                        )
+                    }
+                }
                 Text(
                     text = String.format(
                         Locale.US,
@@ -267,6 +329,9 @@ private fun TripCard(
                         val delta = endBat - startBat
                         add("Bat $startBat% -> $endBat% (${if (delta > 0) "+$delta" else "$delta"}%)")
                     }
+                    if (hasGpxTrack) {
+                        add("Carte & courbes →")
+                    }
                 }
                 if (extras.isNotEmpty()) {
                     Text(
@@ -277,7 +342,7 @@ private fun TripCard(
                 }
                 if (trip.startOdoRaw != null && trip.endOdoRaw != null) {
                     Text(
-                        text = "ODO brut : ${trip.startOdoRaw} -> ${trip.endOdoRaw} (${trip.deviceAddress})",
+                        text = "ODO brut : ${trip.startOdoRaw} -> ${trip.endOdoRaw}",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         color = Color(0xFF64748B)

@@ -2,6 +2,8 @@ package com.example.virvolt.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -9,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -22,6 +25,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.virvolt.ble.ConnectionState
+import com.example.virvolt.ble.FaultSeverity
 import com.example.virvolt.navigation.BatteryRangeEstimator
 import com.example.virvolt.utils.VirvoltViewModel
 import java.util.Locale
@@ -42,6 +46,7 @@ fun DashboardScreen(
     val telemetry by viewModel.telemetry.collectAsState()
     val activeTrip by viewModel.activeTrip.collectAsState()
     val trips by viewModel.trips.collectAsState()
+    val bikeProfiles by viewModel.bikeProfiles.collectAsState()
     val autoStartTrip by viewModel.autoStartTrip.collectAsState()
     val gpsState by viewModel.gpsState.collectAsState()
     val rangeEstimate = remember(telemetry.batteryPercent, telemetry.pasLevel, trips) {
@@ -209,6 +214,72 @@ fun DashboardScreen(
                                 maxFontSize = 12.sp
                             )
                         }
+                    }
+
+                    // Sélecteur rapide multi-vélos si >= 2 vélos enregistrés
+                    if (bikeProfiles.size >= 2) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(bikeProfiles, key = { it.macAddress }) { profile ->
+                                val isCurrent = profile.macAddress.equals(deviceAddress, ignoreCase = true)
+                                FilterChip(
+                                    selected = isCurrent,
+                                    onClick = {
+                                        if (!isCurrent) {
+                                            viewModel.switchToBikeProfile(profile, connectImmediately = true)
+                                        }
+                                    },
+                                    label = { Text(profile.displayName, fontSize = 12.sp, maxLines = 1) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Alerte défaut moteur / contrôleur B02N (si code != 0)
+            telemetry.activeFault?.let { fault ->
+                val isCritical = fault.severity == FaultSeverity.CRITICAL
+                val bgColor = if (isCritical) Color(0xFF7F1D1D) else Color(0xFF78350F)
+                val accentColor = if (isCritical) Color(0xFFFCA5A5) else Color(0xFFFDE68A)
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = bgColor)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = "Alerte défaut vélo",
+                                tint = accentColor
+                            )
+                            Text(
+                                text = "${fault.formattedCode} · ${fault.title}",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
+                        Text(
+                            text = fault.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFF8FAFC)
+                        )
+                        Text(
+                            text = "Conseil : ${fault.advice}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accentColor
+                        )
                     }
                 }
             }

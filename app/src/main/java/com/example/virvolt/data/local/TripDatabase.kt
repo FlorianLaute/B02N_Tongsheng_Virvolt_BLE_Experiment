@@ -5,6 +5,7 @@ import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
@@ -29,7 +30,8 @@ data class TripEntity(
     val trackJson: String = "",
     val elevationGainM: Float = 0f,
     val startBatteryPercent: Int? = null,
-    val endBatteryPercent: Int? = null
+    val endBatteryPercent: Int? = null,
+    val metricsJson: String = ""
 )
 
 @Entity(tableName = "destinations")
@@ -44,10 +46,24 @@ data class SavedDestinationEntity(
     val useCount: Int = 1
 )
 
+@Entity(tableName = "bike_profiles")
+data class BikeProfileEntity(
+    @PrimaryKey val macAddress: String,
+    val displayName: String,
+    val wheelDiameterInches: Float = 27.5f,
+    val odoScaleFactor: Float = 0.1f,
+    val tripScaleFactor: Float = 0.01f,
+    val headlightOffset: Int = 57,
+    val lastConnectedMs: Long = 0L
+)
+
 @Dao
 interface TripDao {
     @Query("SELECT * FROM trips ORDER BY startTimeMs DESC")
     fun observeAll(): Flow<List<TripEntity>>
+
+    @Query("SELECT * FROM trips WHERE id = :id LIMIT 1")
+    suspend fun findById(id: Long): TripEntity?
 
     @Insert
     suspend fun insert(trip: TripEntity): Long
@@ -100,14 +116,30 @@ interface DestinationDao {
     suspend fun clearHistory()
 }
 
+@Dao
+interface BikeProfileDao {
+    @Query("SELECT * FROM bike_profiles ORDER BY lastConnectedMs DESC, displayName COLLATE NOCASE ASC")
+    fun observeAll(): Flow<List<BikeProfileEntity>>
+
+    @Query("SELECT * FROM bike_profiles WHERE macAddress = :mac LIMIT 1")
+    suspend fun findByMac(mac: String): BikeProfileEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(profile: BikeProfileEntity)
+
+    @Query("DELETE FROM bike_profiles WHERE macAddress = :mac")
+    suspend fun deleteByMac(mac: String)
+}
+
 @Database(
-    entities = [TripEntity::class, SavedDestinationEntity::class],
-    version = 3,
+    entities = [TripEntity::class, SavedDestinationEntity::class, BikeProfileEntity::class],
+    version = 4,
     exportSchema = false
 )
 abstract class VirvoltDatabase : RoomDatabase() {
     abstract fun tripDao(): TripDao
     abstract fun destinationDao(): DestinationDao
+    abstract fun bikeProfileDao(): BikeProfileDao
 
     companion object {
         @Volatile
@@ -141,6 +173,25 @@ abstract class VirvoltDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `trips` ADD COLUMN `metricsJson` TEXT NOT NULL DEFAULT ''")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `bike_profiles` (
+                        `macAddress` TEXT NOT NULL PRIMARY KEY,
+                        `displayName` TEXT NOT NULL,
+                        `wheelDiameterInches` REAL NOT NULL,
+                        `odoScaleFactor` REAL NOT NULL,
+                        `tripScaleFactor` REAL NOT NULL,
+                        `headlightOffset` INTEGER NOT NULL,
+                        `lastConnectedMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): VirvoltDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -148,7 +199,7 @@ abstract class VirvoltDatabase : RoomDatabase() {
                     VirvoltDatabase::class.java,
                     "virvolt_trips.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { instance = it }
             }

@@ -16,6 +16,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import com.example.virvolt.ble.B02nFaultDecoder
 import com.example.virvolt.ble.ConnectionState
 import com.example.virvolt.ble.TelemetryRecordSnapshot
 import com.example.virvolt.utils.VirvoltViewModel
@@ -81,6 +84,68 @@ fun TelemetryInspectorScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = Color(0xFF94A3B8)
                     )
+                }
+            }
+
+            // Diagnostic code défaut moteur / contrôleur B02N
+            var lookupCodeText by remember { mutableStateOf("") }
+            val lookupFault = remember(lookupCodeText) {
+                val parsed = lookupCodeText.trim().let { raw ->
+                    if (raw.startsWith("0x", ignoreCase = true)) {
+                        raw.drop(2).toIntOrNull(16)
+                    } else {
+                        raw.toIntOrNull()
+                    }
+                }
+                parsed?.let { B02nFaultDecoder.decode(it) }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (telemetry.activeFault != null) Color(0xFF7F1D1D) else MaterialTheme.colorScheme.surface
+                )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val activeFault = telemetry.activeFault
+                    Text(
+                        text = if (activeFault != null) {
+                            "Défaut actif : ${activeFault.formattedCode} · ${activeFault.title}"
+                        } else {
+                            "Diagnostic moteur / B02N : OK (code 0x00)"
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (activeFault != null) Color(0xFFFCA5A5) else Color(0xFF4ADE80)
+                    )
+                    if (activeFault != null) {
+                        Text(activeFault.description, style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            "Conseil : ${activeFault.advice}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFFDE68A)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = lookupCodeText,
+                        onValueChange = { lookupCodeText = it },
+                        label = { Text("Consulter un code erreur (ex. 8, 21, 30, 0x09)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (lookupFault != null) {
+                        Text(
+                            text = "${lookupFault.formattedCode} — ${lookupFault.title} : ${lookupFault.description} (${lookupFault.advice})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF93C5FD)
+                        )
+                    }
                 }
             }
 

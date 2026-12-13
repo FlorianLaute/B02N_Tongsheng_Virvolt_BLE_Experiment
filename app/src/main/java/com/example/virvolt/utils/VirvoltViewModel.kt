@@ -13,6 +13,7 @@ import com.example.virvolt.ble.DisplayRegisters
 import com.example.virvolt.ble.ScannedBleDevice
 import com.example.virvolt.ble.TelemetryDecoder
 import com.example.virvolt.ble.VirvoltClient
+import com.example.virvolt.data.local.BikeProfileEntity
 import com.example.virvolt.data.local.SavedDestinationEntity
 import com.example.virvolt.data.local.TripEntity
 import com.example.virvolt.navigation.CyclingProfile
@@ -25,6 +26,8 @@ import com.example.virvolt.navigation.PlaceSuggestion
 import com.example.virvolt.navigation.RoutingService
 import com.example.virvolt.navigation.TripAutoAction
 import com.example.virvolt.navigation.TripAutoControl
+import com.example.virvolt.navigation.TripMetricSample
+import com.example.virvolt.navigation.TripMetricsCodec
 import com.example.virvolt.navigation.VoiceGuidanceManager
 import com.example.virvolt.navigation.VoiceGuidancePlanner
 import com.example.virvolt.service.RideForegroundService
@@ -87,6 +90,7 @@ class VirvoltViewModel(
     private val prefs = app.devicePreferences
     private val tripDao = app.database.tripDao()
     private val destinationDao = app.database.destinationDao()
+    private val bikeProfileDao = app.database.bikeProfileDao()
     private val bleScanner = app.bleScanner
     private val gpsTracker = app.gpsTracker
 
@@ -112,6 +116,8 @@ class VirvoltViewModel(
     private var lastTripTickMs: Long = 0L
     private var lastForegroundNotifMs: Long = 0L
     private val activeTripPoints = mutableListOf<GpsPoint>()
+    private val activeTripSamples = mutableListOf<TripMetricSample>()
+    private var lastSampleElapsedSec: Long = -10L
     private var tripStartBatteryPercent: Int? = null
 
     private val _autoStartTrip = MutableStateFlow(prefs.autoStartTrip)
@@ -178,8 +184,14 @@ class VirvoltViewModel(
     private val _tripScaleFactor = MutableStateFlow(prefs.tripScaleFactor)
     val tripScaleFactor: StateFlow<Float> = _tripScaleFactor.asStateFlow()
 
-    // --- Trajets (Room) ---
+    // --- Trajets & Profils multi-vélos (Room) ---
     val trips: StateFlow<List<TripEntity>> = tripDao.observeAll().stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = emptyList()
+    )
+
+    val bikeProfiles: StateFlow<List<BikeProfileEntity>> = bikeProfileDao.observeAll().stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000L),
         initialValue = emptyList()
@@ -211,6 +223,27 @@ class VirvoltViewModel(
     init {
         attachClientForAddress(prefs.lastDeviceAddress)
         observeGpsForNavigation()
+        ensureCurrentBikeProfileSeeded()
+    }
+
+    private fun ensureCurrentBikeProfileSeeded() {
+        val mac = prefs.lastDeviceAddress.trim().uppercase()
+        if (mac.isEmpty()) return
+        viewModelScope.launch {
+            val existing = bikeProfileDao.findByMac(mac)
+            if (existing == null) {
+                bikeProfileDao.upsert(
+                    BikeProfileEntity(
+                        macAddress = mac,
+                        displayName = prefs.lastDeviceName.ifBlank { "Mon VAE B02N" },
+                        odoScaleFactor = prefs.odoScaleFactor,
+                        tripScaleFactor = prefs.tripScaleFactor,
+                        headlightOffset = prefs.headlightOffset,
+                        lastConnectedMs = System.currentTimeMillis()
+                    )
+                )
+            }
+        }
     }
 
     private fun observeGpsForNavigation() {
@@ -289,9 +322,109 @@ class VirvoltViewModel(
         telemetryDecoder.reset()
         _telemetry.value = DecodedTelemetry()
 
+        viewModelScope.launch {
+            val existing = bikeProfileDao.findByMac(normalized)
+            val now = System.currentTimeMillis()
+            if (existing != null) {
+                prefs.lastDeviceName = existing.displayName
+                _selectedDeviceName.value = existing.displayName
+                prefs.odoScaleFactor = existing.odoScaleFactor
+                prefs.tripScaleFactor = existing.tripScaleFactor
+                prefs.headlightOffset = existing.headlightOffset
+                _odoScaleFactor.value = existing.odoScaleFactor
+                _tripScaleFactor.value = existing.tripScaleFactor
+                _headlightOffset.value = existing.headlightOffset
+                telemetryDecoder.updateScales(existing.odoScaleFactor, existing.tripScaleFactor)
+                bikeProfileDao.upsert(existing.copy(lastConnectedMs = now))
+            } else {
+                bikeProfileDao.upsert(
+                    BikeProfileEntity(
+                        macAddress = normalized,
+                        displayName = prefs.lastDeviceName,
+                        odoScaleFactor = _odoScaleFactor.value,
+                        tripScaleFactor = _tripScaleFactor.value,
+                        headlightOffset = _headlightOffset.value,
+                        lastConnectedMs = now
+                    )
+                )
+            }
+        }
+
         attachClientForAddress(normalized)
         if (connectImmediately) {
             connect()
+        }
+    }
+
+    fun switchToBikeProfile(profile: BikeProfileEntity, connectImmediately: Boolean = true) {
+        val normalized = profile.macAddress.trim().uppercase()
+        if (normalized.isEmpty()) return
+
+        bleScanner.stopScan()
+        disconnect()
+
+        prefs.lastDeviceAddress = normalized
+        prefs.lastDeviceName = profile.displayName
+        prefs.odoScaleFactor = profile.odoScaleFactor
+        prefs.tripScaleFactor = profile.tripScaleFactor
+        prefs.headlightOffset = profile.headlightOffset
+
+        _selectedDeviceAddress.value = normalized
+        _selectedDeviceName.value = profile.displayName
+        _odoScaleFactor.value = profile.odoScaleFactor
+        _tripScaleFactor.value = profile.tripScaleFactor
+        _headlightOffset.value = profile.headlightOffset
+
+        telemetryDecoder.reset()
+        telemetryDecoder.updateScales(profile.odoScaleFactor, profile.tripScaleFactor)
+        _telemetry.value = DecodedTelemetry()
+
+        viewModelScope.launch {
+            bikeProfileDao.upsert(profile.copy(lastConnectedMs = System.currentTimeMillis()))
+        }
+
+        attachClientForAddress(normalized)
+        if (connectImmediately) {
+            connect()
+        }
+    }
+
+    fun saveBikeProfile(
+        macAddress: String,
+        displayName: String,
+        wheelDiameterInches: Float,
+        odoScale: Float = _odoScaleFactor.value,
+        tripScale: Float = _tripScaleFactor.value,
+        headlightOffset: Int = _headlightOffset.value
+    ) {
+        val normalized = macAddress.trim().uppercase()
+        val cleanName = displayName.trim().ifBlank { "Mon VAE B02N" }
+        if (normalized.isEmpty()) return
+
+        viewModelScope.launch {
+            val existing = bikeProfileDao.findByMac(normalized)
+            val updated = BikeProfileEntity(
+                macAddress = normalized,
+                displayName = cleanName,
+                wheelDiameterInches = wheelDiameterInches.coerceIn(12f, 32f),
+                odoScaleFactor = odoScale,
+                tripScaleFactor = tripScale,
+                headlightOffset = headlightOffset.coerceIn(0, 255),
+                lastConnectedMs = existing?.lastConnectedMs ?: System.currentTimeMillis()
+            )
+            bikeProfileDao.upsert(updated)
+            if (normalized.equals(_selectedDeviceAddress.value, ignoreCase = true)) {
+                prefs.lastDeviceName = cleanName
+                _selectedDeviceName.value = cleanName
+            }
+            _registerFeedback.value = "Profil vélo « $cleanName » enregistré"
+        }
+    }
+
+    fun deleteBikeProfile(macAddress: String) {
+        val normalized = macAddress.trim().uppercase()
+        viewModelScope.launch {
+            bikeProfileDao.deleteByMac(normalized)
         }
     }
 
@@ -524,6 +657,7 @@ class VirvoltViewModel(
         val clamped = offset.coerceIn(0, 255)
         prefs.headlightOffset = clamped
         _headlightOffset.value = clamped
+        syncActiveBikeProfileCalibration()
     }
 
     fun toggleHeadlight() {
@@ -557,6 +691,24 @@ class VirvoltViewModel(
         _tripScaleFactor.value = tripScale
         _telemetry.value = telemetryDecoder.updateScales(odoScale, tripScale)
         _registerFeedback.value = "Coefficients mis à jour (ODO=$odoScale, Trip=$tripScale)"
+        syncActiveBikeProfileCalibration()
+    }
+
+    private fun syncActiveBikeProfileCalibration() {
+        val mac = _selectedDeviceAddress.value.trim().uppercase()
+        if (mac.isEmpty()) return
+        viewModelScope.launch {
+            val existing = bikeProfileDao.findByMac(mac)
+            if (existing != null) {
+                bikeProfileDao.upsert(
+                    existing.copy(
+                        odoScaleFactor = _odoScaleFactor.value,
+                        tripScaleFactor = _tripScaleFactor.value,
+                        headlightOffset = _headlightOffset.value
+                    )
+                )
+            }
+        }
     }
 
     // --- Enregistrement de trajet (Room) & Auto-start / Auto-pause ---
@@ -577,6 +729,8 @@ class VirvoltViewModel(
         accumulatedPausedMs = 0L
         lastTripTickMs = now
         activeTripPoints.clear()
+        activeTripSamples.clear()
+        lastSampleElapsedSec = -10L
         tripStartBatteryPercent = _telemetry.value.batteryPercent
         val curLat = gpsState.value.latitude
         val curLon = gpsState.value.longitude
@@ -671,6 +825,7 @@ class VirvoltViewModel(
             0f
         }
         val trackJson = GpxCodec.encodeTrackPoints(snapshotPoints)
+        val metricsJson = TripMetricsCodec.encodeSamples(activeTripSamples.toList())
         val startBat = tripStartBatteryPercent
         val endBat = _telemetry.value.batteryPercent
 
@@ -687,13 +842,16 @@ class VirvoltViewModel(
             trackJson = trackJson,
             elevationGainM = elevationGainM,
             startBatteryPercent = startBat,
-            endBatteryPercent = endBat
+            endBatteryPercent = endBat,
+            metricsJson = metricsJson
         )
 
         activeMovingMs = 0L
         accumulatedPausedMs = 0L
         lastTripTickMs = 0L
         activeTripPoints.clear()
+        activeTripSamples.clear()
+        lastSampleElapsedSec = -10L
         tripStartBatteryPercent = null
         _activeTrip.value = ActiveTripState(isRecording = false)
         syncForegroundService(force = true)
@@ -801,6 +959,18 @@ class VirvoltViewModel(
             decoded.speedKmh
         } else {
             gps.gpsSpeedKmh
+        }
+        if (!trip.isPaused && movingSec - lastSampleElapsedSec >= 5L) {
+            lastSampleElapsedSec = movingSec
+            activeTripSamples.add(
+                TripMetricSample(
+                    elapsedSec = movingSec,
+                    speedKmh = currentSpeed,
+                    pasLevel = if (_connectionState.value == ConnectionState.CONNECTED) decoded.pasLevel else null,
+                    batteryPercent = if (_connectionState.value == ConnectionState.CONNECTED) decoded.batteryPercent else null,
+                    altitudeM = gps.altitudeMeters
+                )
+            )
         }
         val maxSpeed = if (trip.isPaused) trip.maxSpeedKmh else maxOf(trip.maxSpeedKmh, currentSpeed)
         val avgSpeed = if (movingSec > 0L) distanceKm / (movingSec / 3600f) else 0f
@@ -1050,6 +1220,15 @@ class VirvoltViewModel(
     fun buildGpxForCurrentRoute(): String? {
         val route = _navigationUi.value.route ?: return null
         return GpxCodec.exportRouteToGpx(route)
+    }
+
+    fun loadTripAsNavigationRoute(trip: TripEntity): Boolean {
+        val points = GpxCodec.decodeTrackPoints(trip.trackJson)
+        if (points.size < 2) return false
+        val gpx = buildGpxForTrip(trip)
+        val label = SimpleDateFormat("dd/MM HH:mm", Locale.FRANCE).format(Date(trip.startTimeMs))
+        importGpxRoute(gpx, "Trajet $label")
+        return true
     }
 
     fun selectDestinationByCoordinates(latitude: Double, longitude: Double) {
