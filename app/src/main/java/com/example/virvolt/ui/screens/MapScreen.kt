@@ -3,23 +3,28 @@ package com.example.virvolt.ui.screens
 import android.annotation.SuppressLint
 import android.graphics.drawable.GradientDrawable
 import android.view.MotionEvent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -41,12 +46,16 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.example.virvolt.ble.B02nNavIcon
 import com.example.virvolt.ble.ConnectionState
 import com.example.virvolt.data.local.SavedDestinationEntity
+import com.example.virvolt.navigation.BatteryCheckStatus
+import com.example.virvolt.navigation.BatteryRangeEstimator
 import com.example.virvolt.navigation.CyclingProfile
 import com.example.virvolt.navigation.CyclingRoute
 import com.example.virvolt.navigation.GpsTrackState
+import com.example.virvolt.navigation.PlaceSuggestion
 import com.example.virvolt.utils.VirvoltViewModel
 import org.osmdroid.events.MapEventsReceiver
 import org.osmdroid.tileprovider.MapTileProviderBasic
+import org.osmdroid.tileprovider.cachemanager.CacheManager
 import org.osmdroid.tileprovider.tilesource.TileSourcePolicy
 import org.osmdroid.tileprovider.tilesource.XYTileSource
 import org.osmdroid.util.BoundingBox
@@ -104,9 +113,12 @@ fun MapScreen(
     onRequestPermissions: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val gps by viewModel.gpsState.collectAsState()
     val navUi by viewModel.navigationUi.collectAsState()
     val connectionState by viewModel.connectionState.collectAsState()
+    val telemetry by viewModel.telemetry.collectAsState()
+    val trips by viewModel.trips.collectAsState()
     val favorites by viewModel.favoriteDestinations.collectAsState()
     val recentHistory by viewModel.recentDestinations.collectAsState()
     val voiceGuidanceEnabled by viewModel.voiceGuidanceEnabled.collectAsState()
@@ -115,14 +127,119 @@ fun MapScreen(
     var addressQuery by remember { mutableStateOf("") }
     var useCyclOsmLayer by remember { mutableStateOf(true) }
     var followGps by remember { mutableStateOf(true) }
+    var headingUpMode by remember { mutableStateOf(false) }
     var recenterTrigger by remember { mutableStateOf(0) }
     var selectedPlacesTab by remember { mutableStateOf(0) } // 0 = Favoris, 1 = Historique
     var favoriteDialogDraft by remember { mutableStateOf<FavoriteDialogDraft?>(null) }
+    var longPressPoint by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+    var mapViewRef by remember { mutableStateOf<MapView?>(null) }
+    var isCachingOffline by remember { mutableStateOf(false) }
+    var offlineCacheStatus by remember { mutableStateOf<String?>(null) }
+
+    val gpxImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val xml = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                if (!xml.isNullOrBlank()) {
+                    val fileName = uri.lastPathSegment?.substringAfterLast('/')?.removeSuffix(".gpx") ?: "Trace GPX"
+                    viewModel.importGpxRoute(xml, fileName)
+                }
+            } catch (e: Exception) {
+                offlineCacheStatus = "Erreur lecture GPX : ${e.localizedMessage ?: "fichier illisible"}"
+            }
+        }
+    }
+
+    val gpxRouteExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/gpx+xml")
+    ) { uri ->
+        if (uri != null) {
+            val gpx = viewModel.buildGpxForCurrentRoute()
+            if (gpx != null) {
+                try {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(gpx.toByteArray(Charsets.UTF_8))
+                    }
+                    offlineCacheStatus = "Itinéraire exporté en GPX !"
+                } catch (e: Exception) {
+                    offlineCacheStatus = "Erreur export GPX : ${e.localizedMessage ?: "échec"}"
+                }
+            }
+        }
+    }
+
+    val routeBatteryAssessment = remember(navUi.route, telemetry.batteryPercent, telemetry.pasLevel, trips) {
+        navUi.route?.let { route ->
+            BatteryRangeEstimator.assessRoute(
+                route = route,
+                batteryPercent = telemetry.batteryPercent,
+                pasLevel = telemetry.pasLevel,
+                pastTrips = trips
+            )
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (gps.hasPermission && !gps.isTracking) {
             viewModel.startGpsTracking()
         }
+    }
+
+    // Dialogue sur appui long sur la carte : Destination / Étape intermédiaire / Favori
+    longPressPoint?.let { (lat, lon) ->
+        AlertDialog(
+            onDismissRequest = { longPressPoint = null },
+            title = { Text("Point sélectionné sur la carte") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = String.format(Locale.US, "Coordonnées : %.5f, %.5f", lat, lon),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF94A3B8)
+                    )
+                    Button(
+                        onClick = {
+                            longPressPoint = null
+                            viewModel.selectDestinationByCoordinates(lat, lon)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Définir comme destination")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            longPressPoint = null
+                            viewModel.addWaypointByCoordinates(lat, lon)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Ajouter comme étape intermédiaire")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            longPressPoint = null
+                            favoriteDialogDraft = FavoriteDialogDraft(
+                                initialLabel = "Point favori",
+                                address = String.format(Locale.US, "Point carte (%.5f, %.5f)", lat, lon),
+                                latitude = lat,
+                                longitude = lon
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Enregistrer en favori")
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { longPressPoint = null }) {
+                    Text("Annuler")
+                }
+            }
+        )
     }
 
     // Dialogue d'ajout / renommage de favori avec label personnalisé
@@ -299,6 +416,56 @@ fun MapScreen(
                                 )
                             }
                         }
+
+                        // Bouton Import GPX (Komoot, Strava, EuroVelo...)
+                        item(key = "import_gpx") {
+                            AssistChip(
+                                onClick = {
+                                    gpxImportLauncher.launch(
+                                        arrayOf("application/gpx+xml", "application/xml", "text/xml", "*/*")
+                                    )
+                                },
+                                label = { Text("Importer GPX") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = null,
+                                        tint = Color(0xFF38BDF8),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    // Étapes intermédiaires actives (waypoints)
+                    if (navUi.waypoints.isNotEmpty()) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            itemsIndexed(navUi.waypoints) { index, wp ->
+                                InputChip(
+                                    selected = true,
+                                    onClick = { viewModel.removeWaypoint(index) },
+                                    label = {
+                                        Text(
+                                            text = "Étape ${index + 1} : ${wp.shortName}",
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    trailingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Retirer étape",
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                )
+                            }
+                        }
                     }
 
                     // Sélecteur de profil vélo (Sécurisé / Équilibré / Direct)
@@ -405,6 +572,15 @@ fun MapScreen(
                                     )
                                 }
                                 IconButton(
+                                    onClick = { viewModel.addWaypoint(place) }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = "Ajouter comme étape",
+                                        tint = Color(0xFF38BDF8)
+                                    )
+                                }
+                                IconButton(
                                     onClick = {
                                         favoriteDialogDraft = FavoriteDialogDraft(
                                             initialLabel = place.shortName,
@@ -432,73 +608,169 @@ fun MapScreen(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF0B1120))
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(340.dp)
-                ) {
-                    InteractiveOsmMap(
-                        gps = gps,
-                        route = navUi.route,
-                        useCyclOsm = useCyclOsmLayer,
-                        followGps = followGps,
-                        recenterTrigger = recenterTrigger,
-                        onUserPan = { followGps = false },
-                        onLongPressCoordinate = { lat, lon ->
-                            viewModel.selectDestinationByCoordinates(lat, lon)
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-
-                    FilledTonalButton(
-                        onClick = { useCyclOsmLayer = !useCyclOsmLayer },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Box(
                         modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(8.dp)
+                            .fillMaxWidth()
+                            .height(340.dp)
                     ) {
-                        Text(
-                            text = if (useCyclOsmLayer) "CyclOSM (pistes vélo)" else "OSM Standard",
-                            fontSize = 11.sp,
-                            maxLines = 1
+                        InteractiveOsmMap(
+                            gps = gps,
+                            route = navUi.route,
+                            waypoints = navUi.waypoints,
+                            useCyclOsm = useCyclOsmLayer,
+                            followGps = followGps,
+                            headingUpMode = headingUpMode,
+                            recenterTrigger = recenterTrigger,
+                            onMapViewReady = { mapViewRef = it },
+                            onUserPan = { followGps = false },
+                            onLongPressCoordinate = { lat, lon ->
+                                longPressPoint = Pair(lat, lon)
+                            },
+                            modifier = Modifier.fillMaxSize()
                         )
+
+                        FilledTonalButton(
+                            onClick = { useCyclOsmLayer = !useCyclOsmLayer },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp)
+                        ) {
+                            Text(
+                                text = if (useCyclOsmLayer) "CyclOSM" else "OSM Std",
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                        }
+
+                        // Bascule orientation carte : Nord en haut vs Cap GPS en haut
+                        FilledTonalButton(
+                            onClick = { headingUpMode = !headingUpMode },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(8.dp)
+                        ) {
+                            Text(
+                                text = if (headingUpMode) "Cap ↑" else "Nord ↑",
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                        }
+
+                        SmallFloatingActionButton(
+                            onClick = {
+                                followGps = true
+                                recenterTrigger += 1
+                                if (!gps.isTracking && gps.hasPermission) {
+                                    viewModel.startGpsTracking()
+                                }
+                            },
+                            containerColor = if (followGps) MaterialTheme.colorScheme.primary else Color(0xFF1E293B),
+                            contentColor = if (followGps) MaterialTheme.colorScheme.onPrimary else Color.White,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.LocationOn,
+                                contentDescription = "Centrer sur ma position GPS"
+                            )
+                        }
+
+                        Surface(
+                            color = Color(0xAA0F172A),
+                            shape = MaterialTheme.shapes.extraSmall,
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(start = 8.dp, end = 64.dp, bottom = 8.dp)
+                        ) {
+                            Text(
+                                text = "© OSM · CyclOSM · Appui long = menu point",
+                                fontSize = 9.sp,
+                                color = Color(0xFFE2E8F0),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     }
 
-                    SmallFloatingActionButton(
-                        onClick = {
-                            followGps = true
-                            recenterTrigger += 1
-                            if (!gps.isTracking && gps.hasPermission) {
-                                viewModel.startGpsTracking()
-                            }
-                        },
-                        containerColor = if (followGps) MaterialTheme.colorScheme.primary else Color(0xFF1E293B),
-                        contentColor = if (followGps) MaterialTheme.colorScheme.onPrimary else Color.White,
+                    // Barre cache hors-ligne (osmdroid CacheManager)
+                    Row(
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(10.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.LocationOn,
-                            contentDescription = "Centrer sur ma position GPS"
-                        )
-                    }
-
-                    Surface(
-                        color = Color(0xAA0F172A),
-                        shape = MaterialTheme.shapes.extraSmall,
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(start = 8.dp, end = 64.dp, bottom = 8.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "© OSM · CyclOSM · Appui long = destination",
-                            fontSize = 9.sp,
-                            color = Color(0xFFE2E8F0),
-                            maxLines = 1,
+                            text = offlineCacheStatus
+                                ?: if (navUi.route != null) {
+                                    "Pré-télécharger les tuiles du parcours"
+                                } else {
+                                    "Cache hors-ligne de la zone affichée"
+                                },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFCBD5E1),
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
                         )
+                        OutlinedButton(
+                            onClick = {
+                                val mv = mapViewRef ?: return@OutlinedButton
+                                if (isCachingOffline) return@OutlinedButton
+                                isCachingOffline = true
+                                offlineCacheStatus = "Téléchargement des tuiles hors-ligne..."
+                                try {
+                                    val cacheManager = CacheManager(mv)
+                                    val callback = object : CacheManager.CacheManagerCallback {
+                                        override fun onTaskComplete() {
+                                            isCachingOffline = false
+                                            offlineCacheStatus = "Carte enregistrée en cache hors-ligne !"
+                                        }
+                                        override fun onTaskFailed(errors: Int) {
+                                            isCachingOffline = false
+                                            offlineCacheStatus = "Cache terminé ($errors erreur(s))"
+                                        }
+                                        override fun updateProgress(
+                                            progress: Int,
+                                            currentZoomLevel: Int,
+                                            zoomMin: Int,
+                                            zoomMax: Int
+                                        ) {
+                                            offlineCacheStatus = "Cache hors-ligne : $progress tuiles (z$currentZoomLevel)"
+                                        }
+                                        override fun downloadStarted() = Unit
+                                        override fun setPossibleTilesInArea(total: Int) {
+                                            offlineCacheStatus = "Cache hors-ligne : $total tuiles à charger..."
+                                        }
+                                    }
+                                    val activeRoute = navUi.route
+                                    if (activeRoute != null && activeRoute.geometry.size >= 2) {
+                                        val pts = ArrayList(activeRoute.geometry.map { GeoPoint(it.latitude, it.longitude) })
+                                        cacheManager.downloadAreaAsyncNoUI(context, pts, 13, 16, callback)
+                                    } else {
+                                        cacheManager.downloadAreaAsyncNoUI(context, mv.boundingBox, 13, 15, callback)
+                                    }
+                                } catch (e: Exception) {
+                                    isCachingOffline = false
+                                    offlineCacheStatus = "Erreur cache : ${e.localizedMessage ?: "indisponible"}"
+                                }
+                            },
+                            enabled = !isCachingOffline,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (isCachingOffline) "En cours..." else "Hors-ligne",
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
@@ -561,10 +833,37 @@ fun MapScreen(
                                 } else {
                                     ""
                                 }
+                                val activeRoute = navUi.route
+                                val climbSuffix = activeRoute?.elevationGainMeters?.let { gain ->
+                                    val loss = activeRoute.elevationLossMeters ?: 0
+                                    " · D+ ${gain}m / D- ${loss}m"
+                                } ?: ""
                                 Text(
-                                    text = "Total restant : ${formatMeters(proj.pathRetainDistance)}$offRouteSuffix",
+                                    text = "Total restant : ${formatMeters(proj.pathRetainDistance)}$climbSuffix$offRouteSuffix",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (proj.isOffRoute) Color(0xFFFBBF24) else Color(0xFF4ADE80)
+                                )
+                            }
+                        }
+
+                        // Alerte / estimation d'autonomie batterie pour cet itinéraire
+                        routeBatteryAssessment?.let { assessment ->
+                            val (bgColor, fgColor) = when (assessment.status) {
+                                BatteryCheckStatus.OK -> Color(0xFF14532D) to Color(0xFF86EFAC)
+                                BatteryCheckStatus.TIGHT -> Color(0xFF78350F) to Color(0xFFFDE68A)
+                                BatteryCheckStatus.INSUFFICIENT -> Color(0xFF7F1D1D) to Color(0xFFFECACA)
+                                BatteryCheckStatus.UNKNOWN -> Color(0xFF1E293B) to Color(0xFFCBD5E1)
+                            }
+                            Surface(
+                                color = bgColor,
+                                shape = MaterialTheme.shapes.small,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = assessment.summaryText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = fgColor,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                 )
                             }
                         }
@@ -602,13 +901,27 @@ fun MapScreen(
                                 onClick = { viewModel.stepNavigationPreview(-1) },
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("← Étape préc.", fontSize = 12.sp, maxLines = 1)
+                                Text("← Préc.", fontSize = 12.sp, maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = { viewModel.stepNavigationPreview(1) },
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text("Étape suiv. →", fontSize = 12.sp, maxLines = 1)
+                                Text("Suiv. →", fontSize = 12.sp, maxLines = 1)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                    gpxRouteExportLauncher.launch("virvolt_route_$stamp.gpx")
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Share,
+                                    contentDescription = "Exporter GPX",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("GPX", fontSize = 12.sp, maxLines = 1)
                             }
                         }
                     } else {
@@ -1006,9 +1319,12 @@ private fun FavoriteLabelDialog(
 private fun InteractiveOsmMap(
     gps: GpsTrackState,
     route: CyclingRoute?,
+    waypoints: List<PlaceSuggestion>,
     useCyclOsm: Boolean,
     followGps: Boolean,
+    headingUpMode: Boolean,
     recenterTrigger: Int,
+    onMapViewReady: (MapView) -> Unit,
     onUserPan: () -> Unit,
     onLongPressCoordinate: (Double, Double) -> Unit,
     modifier: Modifier = Modifier
@@ -1045,6 +1361,10 @@ private fun InteractiveOsmMap(
                 false
             }
         }
+    }
+
+    LaunchedEffect(mapView) {
+        onMapViewReady(mapView)
     }
 
     val routePolyline = remember {
@@ -1154,6 +1474,30 @@ private fun InteractiveOsmMap(
             if (gps.trackPoints.size >= 2) {
                 trackPolyline.setPoints(gps.trackPoints.map { GeoPoint(it.latitude, it.longitude) })
                 view.overlays.add(trackPolyline)
+            }
+
+            // Marqueurs ambre pour chaque étape intermédiaire
+            waypoints.forEachIndexed { idx, wp ->
+                val wpMarker = Marker(view).apply {
+                    setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    position = GeoPoint(wp.latitude, wp.longitude)
+                    title = "Étape ${idx + 1} : ${wp.shortName}"
+                    icon = createCircleDrawable(
+                        fillColor = Color(0xFFF59E0B).toArgb(),
+                        strokeColor = android.graphics.Color.WHITE,
+                        sizePx = 32
+                    )
+                }
+                view.overlays.add(wpMarker)
+            }
+
+            // Rotation de la carte selon le cap GPS (mode "Cap ↑") ou Nord fixe ("Nord ↑")
+            if (headingUpMode) {
+                if (gps.gpsSpeedKmh >= 1.5f) {
+                    view.mapOrientation = -gps.bearingDeg
+                }
+            } else if (view.mapOrientation != 0f) {
+                view.mapOrientation = 0f
             }
 
             val destPt = route?.destinationPoint ?: gps.targetWaypoint

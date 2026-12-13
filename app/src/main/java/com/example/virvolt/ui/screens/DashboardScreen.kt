@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.virvolt.ble.ConnectionState
+import com.example.virvolt.navigation.BatteryRangeEstimator
 import com.example.virvolt.utils.VirvoltViewModel
 import java.util.Locale
 
@@ -40,8 +41,16 @@ fun DashboardScreen(
     val rssi by viewModel.rssi.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
     val activeTrip by viewModel.activeTrip.collectAsState()
+    val trips by viewModel.trips.collectAsState()
     val autoStartTrip by viewModel.autoStartTrip.collectAsState()
     val gpsState by viewModel.gpsState.collectAsState()
+    val rangeEstimate = remember(telemetry.batteryPercent, telemetry.pasLevel, trips) {
+        BatteryRangeEstimator.estimateRemainingRange(
+            batteryPercent = telemetry.batteryPercent,
+            pasLevel = telemetry.pasLevel,
+            pastTrips = trips
+        )
+    }
     val headlightOn by viewModel.headlightOn.collectAsState()
 
     val stateColor = when (connectionState) {
@@ -254,7 +263,10 @@ fun DashboardScreen(
 
                         MetricBadge(
                             label = "BAT",
-                            value = telemetry.batteryPercent?.let { "$it%" } ?: "—",
+                            value = telemetry.batteryPercent?.let { pct ->
+                                val km = rangeEstimate.estimatedRangeKm?.toInt()
+                                if (km != null) "$pct% · ~${km}km" else "$pct%"
+                            } ?: "—",
                             accent = Color(0xFF4ADE80)
                         )
                     }

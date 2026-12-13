@@ -17,7 +17,8 @@ import kotlinx.coroutines.flow.asStateFlow
 data class GpsPoint(
     val latitude: Double,
     val longitude: Double,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val altitudeMeters: Double? = null
 )
 
 data class GpsTrackState(
@@ -205,8 +206,12 @@ class GpsLocationTracker(private val context: Context) {
         lastLocation = location
 
         val current = _state.value
-        val nextPoints = (current.trackPoints + GpsPoint(location.latitude, location.longitude))
-            .takeLast(MAX_TRACK_POINTS)
+        val nextAlt = if (location.hasAltitude()) location.altitude else current.altitudeMeters
+        val nextPoints = (current.trackPoints + GpsPoint(
+            latitude = location.latitude,
+            longitude = location.longitude,
+            altitudeMeters = nextAlt
+        )).takeLast(MAX_TRACK_POINTS)
 
         val (distToTarget, bearingToTarget) = computeGuidance(location, current.targetWaypoint)
 

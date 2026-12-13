@@ -25,7 +25,11 @@ data class TripEntity(
     val avgSpeedKmh: Float,
     val startOdoRaw: Long?,
     val endOdoRaw: Long?,
-    val deviceAddress: String
+    val deviceAddress: String,
+    val trackJson: String = "",
+    val elevationGainM: Float = 0f,
+    val startBatteryPercent: Int? = null,
+    val endBatteryPercent: Int? = null
 )
 
 @Entity(tableName = "destinations")
@@ -98,7 +102,7 @@ interface DestinationDao {
 
 @Database(
     entities = [TripEntity::class, SavedDestinationEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class VirvoltDatabase : RoomDatabase() {
@@ -128,6 +132,15 @@ abstract class VirvoltDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `trips` ADD COLUMN `trackJson` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `trips` ADD COLUMN `elevationGainM` REAL NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `trips` ADD COLUMN `startBatteryPercent` INTEGER")
+                db.execSQL("ALTER TABLE `trips` ADD COLUMN `endBatteryPercent` INTEGER")
+            }
+        }
+
         fun getInstance(context: Context): VirvoltDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -135,7 +148,7 @@ abstract class VirvoltDatabase : RoomDatabase() {
                     VirvoltDatabase::class.java,
                     "virvolt_trips.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { instance = it }
             }

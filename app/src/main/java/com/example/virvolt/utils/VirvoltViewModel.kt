@@ -17,7 +17,9 @@ import com.example.virvolt.data.local.SavedDestinationEntity
 import com.example.virvolt.data.local.TripEntity
 import com.example.virvolt.navigation.CyclingProfile
 import com.example.virvolt.navigation.CyclingRoute
+import com.example.virvolt.navigation.GpsPoint
 import com.example.virvolt.navigation.GpsTrackState
+import com.example.virvolt.navigation.GpxCodec
 import com.example.virvolt.navigation.NavigationProjectionUpdate
 import com.example.virvolt.navigation.PlaceSuggestion
 import com.example.virvolt.navigation.RoutingService
@@ -26,6 +28,8 @@ import com.example.virvolt.navigation.TripAutoControl
 import com.example.virvolt.navigation.VoiceGuidanceManager
 import com.example.virvolt.navigation.VoiceGuidancePlanner
 import com.example.virvolt.service.RideForegroundService
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -41,6 +45,7 @@ data class NavigationUiState(
     val isSearching: Boolean = false,
     val suggestions: List<PlaceSuggestion> = emptyList(),
     val selectedProfile: CyclingProfile = CyclingProfile.SAFE,
+    val waypoints: List<PlaceSuggestion> = emptyList(),
     val selectedDestination: PlaceSuggestion? = null,
     val isCalculatingRoute: Boolean = false,
     val isRerouting: Boolean = false,
@@ -106,6 +111,8 @@ class VirvoltViewModel(
     private var accumulatedPausedMs: Long = 0L
     private var lastTripTickMs: Long = 0L
     private var lastForegroundNotifMs: Long = 0L
+    private val activeTripPoints = mutableListOf<GpsPoint>()
+    private var tripStartBatteryPercent: Int? = null
 
     private val _autoStartTrip = MutableStateFlow(prefs.autoStartTrip)
     val autoStartTrip: StateFlow<Boolean> = _autoStartTrip.asStateFlow()
@@ -569,6 +576,20 @@ class VirvoltViewModel(
         activeMovingMs = 0L
         accumulatedPausedMs = 0L
         lastTripTickMs = now
+        activeTripPoints.clear()
+        tripStartBatteryPercent = _telemetry.value.batteryPercent
+        val curLat = gpsState.value.latitude
+        val curLon = gpsState.value.longitude
+        if (curLat != null && curLon != null) {
+            activeTripPoints.add(
+                GpsPoint(
+                    latitude = curLat,
+                    longitude = curLon,
+                    timestampMs = now,
+                    altitudeMeters = gpsState.value.altitudeMeters
+                )
+            )
+        }
 
         _activeTrip.value = ActiveTripState(
             isRecording = true,
@@ -642,6 +663,16 @@ class VirvoltViewModel(
 
         val durationSec = (activeMovingMs / 1000L).coerceAtLeast(1L)
         val avgSpeed = if (durationSec > 0L) (current.distanceKm / (durationSec / 3600f)) else 0f
+        val snapshotPoints = activeTripPoints.toList()
+        val elevations = snapshotPoints.mapNotNull { it.altitudeMeters }
+        val elevationGainM = if (elevations.size >= 2) {
+            GpxCodec.computeElevationGainLoss(elevations).first.toFloat()
+        } else {
+            0f
+        }
+        val trackJson = GpxCodec.encodeTrackPoints(snapshotPoints)
+        val startBat = tripStartBatteryPercent
+        val endBat = _telemetry.value.batteryPercent
 
         val entity = TripEntity(
             startTimeMs = current.startTimeMs,
@@ -652,12 +683,18 @@ class VirvoltViewModel(
             avgSpeedKmh = avgSpeed,
             startOdoRaw = current.startOdoRaw,
             endOdoRaw = _telemetry.value.rawOdometer,
-            deviceAddress = _selectedDeviceAddress.value
+            deviceAddress = _selectedDeviceAddress.value,
+            trackJson = trackJson,
+            elevationGainM = elevationGainM,
+            startBatteryPercent = startBat,
+            endBatteryPercent = endBat
         )
 
         activeMovingMs = 0L
         accumulatedPausedMs = 0L
         lastTripTickMs = 0L
+        activeTripPoints.clear()
+        tripStartBatteryPercent = null
         _activeTrip.value = ActiveTripState(isRecording = false)
         syncForegroundService(force = true)
 
@@ -727,6 +764,26 @@ class VirvoltViewModel(
             accumulatedPausedMs += delta
         } else {
             activeMovingMs += delta
+            if (tripStartBatteryPercent == null && decoded.batteryPercent != null) {
+                tripStartBatteryPercent = decoded.batteryPercent
+            }
+            val lat = gps.latitude
+            val lon = gps.longitude
+            if (lat != null && lon != null) {
+                val lastPt = activeTripPoints.lastOrNull()
+                val movedEnough = lastPt == null ||
+                    RoutingService.haversineMeters(lastPt.latitude, lastPt.longitude, lat, lon) >= 5f
+                if (movedEnough) {
+                    activeTripPoints.add(
+                        GpsPoint(
+                            latitude = lat,
+                            longitude = lon,
+                            timestampMs = now,
+                            altitudeMeters = gps.altitudeMeters
+                        )
+                    )
+                }
+            }
         }
 
         val movingSec = activeMovingMs / 1000L
@@ -883,6 +940,118 @@ class VirvoltViewModel(
         _navigationUi.value = _navigationUi.value.copy(autoRerouteEnabled = enabled)
     }
 
+    fun addWaypoint(place: PlaceSuggestion) {
+        val current = _navigationUi.value.waypoints
+        val updated = (current + place).take(6)
+        _navigationUi.value = _navigationUi.value.copy(
+            waypoints = updated,
+            suggestions = emptyList(),
+            statusMessage = "Étape ${updated.size} ajoutée : ${place.shortName}"
+        )
+        val dest = _navigationUi.value.selectedDestination
+        if (dest != null && gpsState.value.latitude != null && gpsState.value.longitude != null) {
+            selectDestinationAndComputeRoute(dest)
+        }
+    }
+
+    fun addWaypointByCoordinates(latitude: Double, longitude: Double) {
+        val idx = _navigationUi.value.waypoints.size + 1
+        val label = String.format(Locale.US, "Étape %d (%.4f, %.4f)", idx, latitude, longitude)
+        addWaypoint(
+            PlaceSuggestion(
+                displayName = label,
+                shortName = label,
+                latitude = latitude,
+                longitude = longitude
+            )
+        )
+    }
+
+    fun removeWaypoint(index: Int) {
+        val current = _navigationUi.value.waypoints
+        if (index !in current.indices) return
+        val updated = current.toMutableList().apply { removeAt(index) }
+        _navigationUi.value = _navigationUi.value.copy(waypoints = updated)
+        val dest = _navigationUi.value.selectedDestination
+        if (dest != null && gpsState.value.latitude != null && gpsState.value.longitude != null) {
+            selectDestinationAndComputeRoute(dest)
+        }
+    }
+
+    fun clearWaypoints() {
+        if (_navigationUi.value.waypoints.isEmpty()) return
+        _navigationUi.value = _navigationUi.value.copy(waypoints = emptyList())
+        val dest = _navigationUi.value.selectedDestination
+        if (dest != null && gpsState.value.latitude != null && gpsState.value.longitude != null) {
+            selectDestinationAndComputeRoute(dest)
+        }
+    }
+
+    fun importGpxRoute(gpxXml: String, fallbackName: String = "Trace GPX") {
+        val result = GpxCodec.importGpxToRoute(gpxXml, fallbackName)
+        result.fold(
+            onSuccess = { route ->
+                if (!gpsState.value.isTracking && gpsTracker.hasLocationPermission()) {
+                    gpsTracker.startTracking()
+                }
+                voicePlanner.reset()
+                consecutiveOffRouteCount = 0
+                val destPlace = PlaceSuggestion(
+                    displayName = route.destinationName,
+                    shortName = route.destinationName,
+                    latitude = route.destinationPoint.latitude,
+                    longitude = route.destinationPoint.longitude
+                )
+                gpsTracker.setTargetWaypoint(
+                    route.destinationName,
+                    route.destinationPoint.latitude,
+                    route.destinationPoint.longitude
+                )
+                val initialProjection = RoutingService.computeProjectionUpdate(
+                    route = route,
+                    currentLat = gpsState.value.latitude,
+                    currentLon = gpsState.value.longitude,
+                    previousStepIndex = 0
+                )
+                val climbText = route.elevationGainMeters?.let { " · D+ ${it}m" } ?: ""
+                _navigationUi.value = _navigationUi.value.copy(
+                    selectedDestination = destPlace,
+                    waypoints = emptyList(),
+                    suggestions = emptyList(),
+                    isCalculatingRoute = false,
+                    isRerouting = false,
+                    route = route,
+                    currentStepIndex = initialProjection.currentStepIndex,
+                    projection = initialProjection,
+                    statusMessage = "GPX chargé : ${route.destinationName} (${String.format(Locale.US, "%.1f km", route.totalDistanceMeters / 1000f)}$climbText · ${route.steps.size} étapes)"
+                )
+                syncForegroundService(force = true)
+            },
+            onFailure = { err ->
+                _navigationUi.value = _navigationUi.value.copy(
+                    statusMessage = "Erreur import GPX : ${err.message ?: "format invalide"}"
+                )
+            }
+        )
+    }
+
+    fun buildGpxForTrip(trip: TripEntity): String {
+        val points = GpxCodec.decodeTrackPoints(trip.trackJson)
+        val label = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.FRANCE).format(Date(trip.startTimeMs))
+        return GpxCodec.exportTripToGpx(
+            name = "Trajet Virvolt $label",
+            startTimeMs = trip.startTimeMs,
+            points = points,
+            distanceKm = trip.distanceKm,
+            elevationGainM = trip.elevationGainM
+        )
+    }
+
+    fun buildGpxForCurrentRoute(): String? {
+        val route = _navigationUi.value.route ?: return null
+        return GpxCodec.exportRouteToGpx(route)
+    }
+
     fun selectDestinationByCoordinates(latitude: Double, longitude: Double) {
         val label = String.format(Locale.US, "Point carte (%.4f, %.4f)", latitude, longitude)
         selectDestinationAndComputeRoute(
@@ -916,6 +1085,7 @@ class VirvoltViewModel(
         }
 
         val profile = _navigationUi.value.selectedProfile
+        val waypoints = _navigationUi.value.waypoints
         viewModelScope.launch {
             _navigationUi.value = _navigationUi.value.copy(
                 selectedDestination = place,
@@ -924,7 +1094,13 @@ class VirvoltViewModel(
                 statusMessage = "Calcul itinéraire ${profile.shortLabel} vers ${place.shortName}..."
             )
 
-            val routeResult = RoutingService.fetchCyclingRoute(currentLat, currentLon, place, profile)
+            val routeResult = RoutingService.fetchCyclingRoute(
+                fromLat = currentLat,
+                fromLon = currentLon,
+                destination = place,
+                profile = profile,
+                waypoints = waypoints
+            )
             routeResult.fold(
                 onSuccess = { route ->
                     voicePlanner.reset()
@@ -934,12 +1110,13 @@ class VirvoltViewModel(
                         currentLon = currentLon,
                         previousStepIndex = 0
                     )
+                    val climbText = route.elevationGainMeters?.let { " · D+ ${it}m" } ?: ""
                     _navigationUi.value = _navigationUi.value.copy(
                         isCalculatingRoute = false,
                         route = route,
                         currentStepIndex = initialProjection.currentStepIndex,
                         projection = initialProjection,
-                        statusMessage = "${route.engineName} : ${route.steps.size} étapes (${route.totalDistanceMeters} m)"
+                        statusMessage = "${route.engineName} : ${route.steps.size} étapes (${String.format(Locale.US, "%.1f km", route.totalDistanceMeters / 1000f)}$climbText)"
                     )
                     syncForegroundService(force = true)
                 },
@@ -968,7 +1145,13 @@ class VirvoltViewModel(
                 statusMessage = "Hors itinéraire (${offRouteMeters} m) — recalcul ${profile.shortLabel}..."
             )
 
-            val routeResult = RoutingService.fetchCyclingRoute(fromLat, fromLon, destination, profile)
+            val routeResult = RoutingService.fetchCyclingRoute(
+                fromLat = fromLat,
+                fromLon = fromLon,
+                destination = destination,
+                profile = profile,
+                waypoints = _navigationUi.value.waypoints
+            )
             routeResult.fold(
                 onSuccess = { newRoute ->
                     voicePlanner.reset()

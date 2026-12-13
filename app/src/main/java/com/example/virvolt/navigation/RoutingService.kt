@@ -96,7 +96,9 @@ data class CyclingRoute(
     val geometry: List<GpsPoint>,
     val steps: List<RouteStep>,
     val profile: CyclingProfile = CyclingProfile.SAFE,
-    val engineName: String = "Valhalla OSM"
+    val engineName: String = "Valhalla OSM",
+    val elevationGainMeters: Int? = null,
+    val elevationLossMeters: Int? = null
 )
 
 data class NavigationProjectionUpdate(
@@ -168,63 +170,118 @@ object RoutingService {
     }
 
     /**
-     * Calcule un itinéraire vélo étape par étape (Valhalla sécurisé en priorité, fallback OSRM Bike)
+     * Calcule un itinéraire vélo étape par étape (Valhalla sécurisé en priorité, fallback OSRM Bike),
+     * avec prise en charge d'étapes intermédiaires et récupération du dénivelé D+/D-.
      */
     suspend fun fetchCyclingRoute(
         fromLat: Double,
         fromLon: Double,
         destination: PlaceSuggestion,
-        profile: CyclingProfile = CyclingProfile.SAFE
+        profile: CyclingProfile = CyclingProfile.SAFE,
+        waypoints: List<PlaceSuggestion> = emptyList()
     ): Result<CyclingRoute> = withContext(Dispatchers.IO) {
         var lastError: Exception? = null
+        var computed: CyclingRoute? = null
 
         // 1. Moteur principal : Valhalla OSM (privilégie fortement pistes cyclables & voies vertes)
         try {
-            val valhallaBody = buildValhallaRequestBody(fromLat, fromLon, destination, profile)
+            val valhallaBody = buildValhallaRequestBody(fromLat, fromLon, destination, profile, waypoints)
             val response = httpPostJson("https://valhalla1.openstreetmap.de/route", valhallaBody)
-            val parsed = parseValhallaResponse(response, destination, profile)
-            if (parsed != null) {
-                return@withContext Result.success(parsed)
-            }
+            computed = parseValhallaResponse(response, destination, profile)
         } catch (e: Exception) {
             Log.w(TAG, "Échec Valhalla OSM, bascule vers OSRM Bike : ${e.message}")
             lastError = e
         }
 
         // 2. Fallback : OSRM Cycling
-        val coords = String.format(
-            Locale.US,
-            "%.6f,%.6f;%.6f,%.6f",
-            fromLon, fromLat,
-            destination.longitude, destination.latitude
-        )
-
-        val endpoints = listOf(
-            "https://routing.openstreetmap.de/routed-bike/route/v1/cycling/$coords?overview=full&geometries=geojson&steps=true",
-            "https://router.project-osrm.org/route/v1/cycling/$coords?overview=full&geometries=geojson&steps=true"
-        )
-
-        for (url in endpoints) {
-            try {
-                val body = httpGet(url)
-                val parsed = parseOsrmResponse(body, destination, profile)
-                if (parsed != null) {
-                    return@withContext Result.success(parsed)
+        if (computed == null) {
+            val coordList = buildList {
+                add(String.format(Locale.US, "%.6f,%.6f", fromLon, fromLat))
+                waypoints.forEach { wp ->
+                    add(String.format(Locale.US, "%.6f,%.6f", wp.longitude, wp.latitude))
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Échec endpoint OSRM ($url): ${e.message}")
-                lastError = e
+                add(String.format(Locale.US, "%.6f,%.6f", destination.longitude, destination.latitude))
+            }
+            val coords = coordList.joinToString(";")
+
+            val endpoints = listOf(
+                "https://routing.openstreetmap.de/routed-bike/route/v1/cycling/$coords?overview=full&geometries=geojson&steps=true",
+                "https://router.project-osrm.org/route/v1/cycling/$coords?overview=full&geometries=geojson&steps=true"
+            )
+
+            for (url in endpoints) {
+                try {
+                    val body = httpGet(url)
+                    val parsed = parseOsrmResponse(body, destination, profile)
+                    if (parsed != null) {
+                        computed = parsed
+                        break
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Échec endpoint OSRM ($url): ${e.message}")
+                    lastError = e
+                }
             }
         }
 
-        Result.failure(lastError ?: IllegalStateException("Impossible de calculer l'itinéraire vélo"))
+        val route = computed
+            ?: return@withContext Result.failure(lastError ?: IllegalStateException("Impossible de calculer l'itinéraire vélo"))
+
+        // Enrichir avec le dénivelé D+ / D- (non bloquant si le service d'altitude échoue)
+        val elevation = fetchElevationGainLoss(route.geometry)
+        val enriched = if (elevation != null) {
+            route.copy(
+                elevationGainMeters = elevation.first,
+                elevationLossMeters = elevation.second
+            )
+        } else {
+            route
+        }
+
+        Result.success(enriched)
+    }
+
+    /**
+     * Interroge l'API Valhalla /height pour calculer le dénivelé positif (D+) et négatif (D-) de l'itinéraire.
+     */
+    private fun fetchElevationGainLoss(geometry: List<GpsPoint>): Pair<Int, Int>? {
+        if (geometry.size < 2) return null
+        return try {
+            val sampled = GpxCodec.downsample(geometry, maxPoints = 90)
+            val shapeArr = JSONArray().apply {
+                sampled.forEach { pt ->
+                    put(JSONObject().apply {
+                        put("lat", pt.latitude)
+                        put("lon", pt.longitude)
+                    })
+                }
+            }
+            val req = JSONObject().apply {
+                put("shape", shapeArr)
+                put("range", false)
+            }.toString()
+            val body = httpPostJson("https://valhalla1.openstreetmap.de/height", req)
+            val root = JSONObject(body)
+            val heights = root.optJSONArray("height") ?: return null
+            val list = ArrayList<Double>(heights.length())
+            for (i in 0 until heights.length()) {
+                if (!heights.isNull(i)) {
+                    list.add(heights.getDouble(i))
+                }
+            }
+            if (list.size < 2) null else GpxCodec.computeElevationGainLoss(list)
+        } catch (e: Exception) {
+            Log.d(TAG, "Profil d'altitude indisponible : ${e.message}")
+            null
+        }
     }
 
     internal fun buildValhallaRequestBody(
         fromLat: Double,
         fromLon: Double,
         destination: PlaceSuggestion,
-        profile: CyclingProfile
+        profile: CyclingProfile,
+        waypoints: List<PlaceSuggestion> = emptyList()
     ): String {
         val root = JSONObject().apply {
             put(
@@ -234,6 +291,13 @@ object RoutingService {
                         put("lat", fromLat)
                         put("lon", fromLon)
                     })
+                    waypoints.forEach { wp ->
+                        put(JSONObject().apply {
+                            put("lat", wp.latitude)
+                            put("lon", wp.longitude)
+                            put("type", "break")
+                        })
+                    }
                     put(JSONObject().apply {
                         put("lat", destination.latitude)
                         put("lon", destination.longitude)
@@ -277,43 +341,61 @@ object RoutingService {
         val legs = trip.optJSONArray("legs") ?: return null
         if (legs.length() == 0) return null
 
-        val leg = legs.getJSONObject(0)
-        val summary = leg.optJSONObject("summary") ?: trip.optJSONObject("summary")
-        val totalDistance = ((summary?.optDouble("length", 0.0) ?: 0.0) * 1000.0).toInt()
-        val totalDuration = (summary?.optDouble("time", 0.0) ?: 0.0).toInt()
+        val tripSummary = trip.optJSONObject("summary")
+            ?: legs.getJSONObject(0).optJSONObject("summary")
+        val totalDistance = ((tripSummary?.optDouble("length", 0.0) ?: 0.0) * 1000.0).toInt()
+        val totalDuration = (tripSummary?.optDouble("time", 0.0) ?: 0.0).toInt()
 
-        val encodedShape = leg.optString("shape", "")
-        val geometry = if (encodedShape.isNotEmpty()) decodePolyline6(encodedShape) else emptyList()
-
-        val maneuvers = leg.optJSONArray("maneuvers") ?: return null
+        val geometry = mutableListOf<GpsPoint>()
         val stepsList = mutableListOf<RouteStep>()
 
-        for (i in 0 until maneuvers.length()) {
-            val m = maneuvers.getJSONObject(i)
-            val typeInt = m.optInt("type", 8)
-            val distMeters = (m.optDouble("length", 0.0) * 1000.0).toInt()
-            val instruction = m.optString("instruction", "").trim()
-            val streetNames = m.optJSONArray("street_names")
-            val roadName = if (streetNames != null && streetNames.length() > 0) {
-                streetNames.optString(0, "")
-            } else {
-                ""
+        for (legIndex in 0 until legs.length()) {
+            val leg = legs.getJSONObject(legIndex)
+            val isLastLeg = legIndex == legs.length() - 1
+            val encodedShape = leg.optString("shape", "")
+            val legGeometry = if (encodedShape.isNotEmpty()) decodePolyline6(encodedShape) else emptyList()
+            if (geometry.isEmpty()) {
+                geometry.addAll(legGeometry)
+            } else if (legGeometry.isNotEmpty()) {
+                geometry.addAll(legGeometry.drop(1))
             }
-            val shapeIdx = m.optInt("begin_shape_index", 0)
-            val point = geometry.getOrNull(shapeIdx)
-                ?: GpsPoint(destination.latitude, destination.longitude)
 
-            stepsList.add(
-                RouteStep(
-                    distanceMeters = distMeters,
-                    roadName = roadName,
-                    maneuverType = "valhalla_$typeInt",
-                    maneuverModifier = "",
-                    iconCode = B02nNavIcon.fromValhallaType(typeInt),
-                    maneuverPoint = point,
-                    customInstruction = instruction.ifBlank { null }
+            val maneuvers = leg.optJSONArray("maneuvers") ?: continue
+            for (i in 0 until maneuvers.length()) {
+                val m = maneuvers.getJSONObject(i)
+                val typeInt = m.optInt("type", 8)
+                val distMeters = (m.optDouble("length", 0.0) * 1000.0).toInt()
+                val instruction = m.optString("instruction", "").trim()
+                val streetNames = m.optJSONArray("street_names")
+                val roadName = if (streetNames != null && streetNames.length() > 0) {
+                    streetNames.optString(0, "")
+                } else {
+                    ""
+                }
+                val shapeIdx = m.optInt("begin_shape_index", 0)
+                val point = legGeometry.getOrNull(shapeIdx)
+                    ?: GpsPoint(destination.latitude, destination.longitude)
+
+                val icon = B02nNavIcon.fromValhallaType(typeInt)
+                // Éviter de marquer "Arrivée" sur une étape intermédiaire (remplacer par Tout droit)
+                val effectiveIcon = if (!isLastLeg && icon == B02nNavIcon.ARRIVE) {
+                    B02nNavIcon.STRAIGHT
+                } else {
+                    icon
+                }
+
+                stepsList.add(
+                    RouteStep(
+                        distanceMeters = distMeters,
+                        roadName = roadName,
+                        maneuverType = "valhalla_$typeInt",
+                        maneuverModifier = "",
+                        iconCode = effectiveIcon,
+                        maneuverPoint = point,
+                        customInstruction = instruction.ifBlank { null }
+                    )
                 )
-            )
+            }
         }
 
         if (stepsList.isEmpty()) return null
