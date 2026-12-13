@@ -62,6 +62,9 @@ interface TripDao {
     @Query("SELECT * FROM trips ORDER BY startTimeMs DESC")
     fun observeAll(): Flow<List<TripEntity>>
 
+    @Query("SELECT * FROM trips ORDER BY startTimeMs DESC")
+    suspend fun getAll(): List<TripEntity>
+
     @Query("SELECT * FROM trips WHERE id = :id LIMIT 1")
     suspend fun findById(id: Long): TripEntity?
 
@@ -77,6 +80,9 @@ interface TripDao {
 
 @Dao
 interface DestinationDao {
+    @Query("SELECT * FROM destinations ORDER BY lastUsedMs DESC")
+    suspend fun getAll(): List<SavedDestinationEntity>
+
     @Query("SELECT * FROM destinations WHERE isFavorite = 1 ORDER BY label COLLATE NOCASE ASC")
     fun observeFavorites(): Flow<List<SavedDestinationEntity>>
 
@@ -120,6 +126,9 @@ interface DestinationDao {
 interface BikeProfileDao {
     @Query("SELECT * FROM bike_profiles ORDER BY lastConnectedMs DESC, displayName COLLATE NOCASE ASC")
     fun observeAll(): Flow<List<BikeProfileEntity>>
+
+    @Query("SELECT * FROM bike_profiles ORDER BY lastConnectedMs DESC")
+    suspend fun getAll(): List<BikeProfileEntity>
 
     @Query("SELECT * FROM bike_profiles WHERE macAddress = :mac LIMIT 1")
     suspend fun findByMac(mac: String): BikeProfileEntity?

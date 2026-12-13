@@ -1,5 +1,7 @@
 package com.example.virvolt.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -14,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -22,6 +25,10 @@ import com.example.virvolt.ble.ConnectionState
 import com.example.virvolt.ble.DisplayRegisterEntry
 import com.example.virvolt.data.local.BikeProfileEntity
 import com.example.virvolt.utils.VirvoltViewModel
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -31,10 +38,58 @@ fun SettingsScreen(
     onOpenTelemetryInspector: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val connectionState by viewModel.connectionState.collectAsState()
     val registers by viewModel.displayRegisters.collectAsState()
     val isReading by viewModel.isReadingRegisters.collectAsState()
     val feedback by viewModel.registerFeedback.collectAsState()
+    var backupStatusMessage by remember { mutableStateOf<String?>(null) }
+
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                try {
+                    val json = viewModel.exportBackupJson()
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    }
+                    backupStatusMessage = "Sauvegarde JSON exportée avec succès !"
+                } catch (e: Exception) {
+                    backupStatusMessage = "Erreur export sauvegarde : ${e.localizedMessage ?: "échec"}"
+                }
+            }
+        }
+    }
+
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                try {
+                    val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    if (raw.isNullOrBlank()) {
+                        backupStatusMessage = "Fichier de sauvegarde vide"
+                        return@launch
+                    }
+                    viewModel.importBackupJson(raw).fold(
+                        onSuccess = { summary ->
+                            backupStatusMessage =
+                                "Restauré : ${summary.bikesImported} vélo(s), ${summary.destinationsImported} destination(s), ${summary.tripsImported} trajet(s)"
+                        },
+                        onFailure = { err ->
+                            backupStatusMessage = "Sauvegarde invalide : ${err.localizedMessage ?: "format JSON incorrect"}"
+                        }
+                    )
+                } catch (e: Exception) {
+                    backupStatusMessage = "Erreur lecture sauvegarde : ${e.localizedMessage ?: "échec"}"
+                }
+            }
+        }
+    }
     val autoReconnect by viewModel.autoReconnect.collectAsState()
     val autoStartTrip by viewModel.autoStartTrip.collectAsState()
     val autoPauseTrip by viewModel.autoPauseTrip.collectAsState()
@@ -270,6 +325,59 @@ fun SettingsScreen(
                                 }
                             }
                             Divider(color = Color(0xFF1E293B))
+                        }
+                    }
+                }
+            }
+
+            // Sauvegarde / Restauration locale JSON
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Sauvegarde & Restauration (JSON)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Exporte ou restaure tes profils vélos, favoris, historique de destinations et trajets enregistrés lors d'un changement de téléphone.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF94A3B8)
+                    )
+                    if (backupStatusMessage != null) {
+                        Text(
+                            text = backupStatusMessage!!,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFF4ADE80)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                backupExportLauncher.launch("virvolt_backup_$stamp.json")
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Exporter JSON", maxLines = 1)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                backupImportLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Importer JSON", maxLines = 1)
                         }
                     }
                 }

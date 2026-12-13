@@ -13,6 +13,8 @@ import com.example.virvolt.ble.DisplayRegisters
 import com.example.virvolt.ble.ScannedBleDevice
 import com.example.virvolt.ble.TelemetryDecoder
 import com.example.virvolt.ble.VirvoltClient
+import com.example.virvolt.data.local.BackupCodec
+import com.example.virvolt.data.local.BackupRestoreSummary
 import com.example.virvolt.data.local.BikeProfileEntity
 import com.example.virvolt.data.local.SavedDestinationEntity
 import com.example.virvolt.data.local.TripEntity
@@ -1637,6 +1639,105 @@ class VirvoltViewModel(
         viewModelScope.launch {
             destinationDao.clearHistory()
         }
+    }
+
+    // --- Sauvegarde / Restauration locale JSON ---
+
+    suspend fun exportBackupJson(): String {
+        val bikes = bikeProfileDao.getAll()
+        val dests = destinationDao.getAll()
+        val allTrips = tripDao.getAll()
+        return BackupCodec.encode(
+            bikeProfiles = bikes,
+            destinations = dests,
+            trips = allTrips
+        )
+    }
+
+    suspend fun importBackupJson(rawJson: String): Result<BackupRestoreSummary> {
+        val decoded = BackupCodec.decode(rawJson).getOrElse { return Result.failure(it) }
+        var bikesCount = 0
+        var destsCount = 0
+        var tripsCount = 0
+
+        decoded.bikeProfiles.forEach { bp ->
+            val mac = bp.macAddress.trim().uppercase()
+            if (mac.isNotEmpty()) {
+                bikeProfileDao.upsert(
+                    BikeProfileEntity(
+                        macAddress = mac,
+                        displayName = bp.displayName.ifBlank { "Mon VAE B02N" },
+                        wheelDiameterInches = bp.wheelDiameterInches,
+                        odoScaleFactor = bp.odoScaleFactor,
+                        tripScaleFactor = bp.tripScaleFactor,
+                        headlightOffset = bp.headlightOffset,
+                        lastConnectedMs = bp.lastConnectedMs
+                    )
+                )
+                bikesCount += 1
+            }
+        }
+
+        val delta = 0.00045
+        decoded.destinations.forEach { d ->
+            val existing = destinationDao.findNearby(
+                minLat = d.latitude - delta,
+                maxLat = d.latitude + delta,
+                minLon = d.longitude - delta,
+                maxLon = d.longitude + delta,
+                isFavorite = d.isFavorite
+            )
+            if (existing == null) {
+                destinationDao.insert(
+                    SavedDestinationEntity(
+                        label = d.label,
+                        address = d.address,
+                        latitude = d.latitude,
+                        longitude = d.longitude,
+                        isFavorite = d.isFavorite,
+                        lastUsedMs = d.lastUsedMs,
+                        useCount = d.useCount
+                    )
+                )
+                destsCount += 1
+            }
+        }
+
+        val existingTrips = tripDao.getAll()
+        val existingTripKeys = existingTrips.map { "${it.startTimeMs}_${it.deviceAddress.uppercase()}" }.toSet()
+        decoded.trips.forEach { t ->
+            val key = "${t.startTimeMs}_${t.deviceAddress.uppercase()}"
+            if (key !in existingTripKeys) {
+                tripDao.insert(
+                    TripEntity(
+                        startTimeMs = t.startTimeMs,
+                        endTimeMs = t.endTimeMs,
+                        durationSec = t.durationSec,
+                        distanceKm = t.distanceKm,
+                        maxSpeedKmh = t.maxSpeedKmh,
+                        avgSpeedKmh = t.avgSpeedKmh,
+                        startOdoRaw = t.startOdoRaw,
+                        endOdoRaw = t.endOdoRaw,
+                        deviceAddress = t.deviceAddress,
+                        trackJson = t.trackJson,
+                        elevationGainM = t.elevationGainM,
+                        startBatteryPercent = t.startBatteryPercent,
+                        endBatteryPercent = t.endBatteryPercent,
+                        metricsJson = t.metricsJson
+                    )
+                )
+                tripsCount += 1
+            }
+        }
+
+        val summary = BackupRestoreSummary(
+            bikesImported = bikesCount,
+            destinationsImported = destsCount,
+            tripsImported = tripsCount
+        )
+        _registerFeedback.value =
+            "Sauvegarde restaurée : $bikesCount vélo(s), $destsCount destination(s), $tripsCount trajet(s)"
+        return Result.success(summary)
     }
 
     private fun recordDestinationUsage(place: PlaceSuggestion) {

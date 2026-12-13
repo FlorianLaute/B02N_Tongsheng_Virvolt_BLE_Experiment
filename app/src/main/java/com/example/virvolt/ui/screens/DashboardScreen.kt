@@ -1,5 +1,6 @@
 package com.example.virvolt.ui.screens
 
+import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
@@ -18,6 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,6 +84,10 @@ fun DashboardScreen(
     }
     val speedSource = if (useBleSpeed) "BLE" else "GPS"
 
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+        configuration.screenWidthDp >= 600
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -98,14 +104,7 @@ fun DashboardScreen(
         },
         modifier = modifier
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+        val connectionAndFaultSection: @Composable () -> Unit = {
             // Carte de connexion BLE
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -285,6 +284,9 @@ fun DashboardScreen(
             }
 
             // Compteur principal style écran B02N
+        }
+
+        val speedometerSection: @Composable () -> Unit = {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF0B1120))
@@ -386,6 +388,9 @@ fun DashboardScreen(
             }
 
             // Enregistreur de trajet (compact, sur une seule ligne)
+        }
+
+        val tripSection: @Composable () -> Unit = {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
@@ -501,6 +506,51 @@ fun DashboardScreen(
                         }
                     }
                 }
+            }
+        }
+
+        if (isLandscape) {
+            // Mode guidon / paysage : compteur B02N géant à gauche, connexion & trajet à droite
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1.1f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    speedometerSection()
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    connectionAndFaultSection()
+                    tripSection()
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                connectionAndFaultSection()
+                speedometerSection()
+                tripSection()
             }
         }
     }

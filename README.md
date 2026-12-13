@@ -1,6 +1,6 @@
 # B02N Tongsheng / Virvolt 900 — Application Android BLE
 
-Application Android open-source (Kotlin + Jetpack Compose) permettant de communiquer en Bluetooth Low Energy (BLE) avec un écran **Huiye B02N** (kits vélo électrique **Virvolt 900 / Tongsheng**) : tableau de bord temps réel, historique des trajets, exploration des registres écran et **navigation GPS gratuite projetée directement sur l'écran du vélo**.
+Application Android open-source (Kotlin + Jetpack Compose) permettant de communiquer en Bluetooth Low Energy (BLE) avec un écran **Huiye B02N** (kits vélo électrique **Virvolt 900 / Tongsheng**) : tableau de bord temps réel, diagnostic moteur, profils multi-vélos, enregistrement automatique des trajets, **navigation GPS vélo sécurisée projetée directement sur l'écran du vélo** et guidage vocal en français.
 
 > **Projet expérimental** : cette application est indépendante et n'est pas affiliée à Huiye, Tongsheng ou Virvolt. Utilisez-la à vos propres risques, notamment lors de l'écriture sur les registres de l'écran.
 
@@ -8,25 +8,39 @@ Application Android open-source (Kotlin + Jetpack Compose) permettant de communi
 
 ## Fonctionnalités
 
-- **Appairage rapide multi-vélos** :
-  - Scan du **QR code** affiché par l'écran du vélo (via Google Play Services Code Scanner) pour extraire automatiquement l'adresse MAC.
+### Connexion BLE, multi-vélos & diagnostic VAE
+- **Appairage rapide** :
+  - Scan du **QR code** affiché par l'écran du vélo (Google Play Services Code Scanner) pour extraire automatiquement l'adresse MAC.
   - Scanner **BLE** détectant les écrans `VIRVOLT` / service Nordic UART (`NUS`).
-  - Mémorisation de la dernière adresse MAC et **reconnexion automatique**.
+  - **Reconnexion automatique** et **profils multi-vélos** (nom personnalisé, MAC, taille de roue, calibration ODO/Trip, offset phare et statistiques de trajets séparées par vélo).
 - **Tableau de bord temps réel (protocole BFIOT)** :
   - Authentification AES-128-ECB + keepalive horloge Unix (offset 62).
-  - Vitesse instantanée BLE (`km/h`), niveau d'assistance **PAS** (`x/5`), batterie (`%`), état du **phare**, **ODO** et **TRIP**.
-- **Navigation GPS gratuite projetée sur l'écran B02N** :
-  - **Carte interactive CyclOSM / OpenStreetMap** (`osmdroid`) affichant directement les pistes cyclables et voies vertes (zoom, déplacement, recentrage GPS, destination par appui long sur la carte).
+  - Vitesse instantanée BLE (`km/h`), niveau d'assistance **PAS** (`x/5`), batterie (`%`), **autonomie restante estimée (`km`)**, état du **phare**, **ODO** et **TRIP**.
+  - **Décodage des codes d'erreur moteur / contrôleur** Tongsheng & B02N avec alerte en français et conseil de dépannage.
+  - **Mode paysage / support guidon** : affichage cockpit 2 colonnes sans défilement sur le tableau de bord et la carte.
+
+### Mode conduite (téléphone dans la poche)
+- **Foreground Service (`location|connectedDevice`) + notification persistante** : maintient le GPS, le trajet et les flèches sur l'écran B02N même écran éteint.
+- **Démarrage & pause automatique des trajets** : démarre dès que le vélo roule (`≥ 2,5 km/h`), met en pause automatiquement aux feux rouges (`< 1,2 km/h`) et exclut les arrêts du calcul de vitesse moyenne.
+- **Guidage vocal en français (Text-to-Speech)** : annonce chaque virage sur 3 paliers (~250 m, ~80 m, « Maintenant… »), les recalculs hors-route et l'arrivée, avec atténuation temporaire (*audio ducking*) de la musique en cours.
+
+### Navigation vélo sécurisée, GPX & autonomie
+- **Carte interactive CyclOSM / OpenStreetMap** (`osmdroid`) mettant en valeur les pistes cyclables et voies vertes :
+  - Bascule **CyclOSM / OSM Standard** et orientation **Nord ↑ / Cap GPS ↑**.
+  - **Cache hors-ligne (`CacheManager`)** pour pré-télécharger les tuiles autour d'un itinéraire ou d'une zone.
+- **Calcul d'itinéraire vélo sécurisé** :
   - Recherche d'adresse gratuite via **OpenStreetMap Nominatim**.
-  - Calcul d'itinéraire vélo **sécurisé** via **Valhalla OSM** (profil *Sécurisé* privilégiant pistes cyclables, voies vertes et rues calmes, avec choix *Équilibré* / *Direct* et fallback **OSRM Cycling**).
-  - **Recalcul automatique d'itinéraire** en cas de sortie de route (> 45 m), avec mise à jour immédiate sur la carte et sur l'écran B02N (`DST=0xF1`, `CMD=0x03`).
-  - **Destinations favorites (labels personnalisés : Home, Work, etc.) et historique récent** sauvegardés localement en base Room, accessibles en 1 clic.
-- **Enregistrement et historique des trajets (Room)** :
-  - Sauvegarde locale de la durée, distance, vitesse moyenne/max et delta ODO brut.
-- **Outils avancés (onglet Réglages)** :
-  - Lecture / écriture sécurisée sur la table écran `0x10` (jamais de lecture hors `0x10`).
-  - Test de commande phare (offset configurable) et calibration des coefficients ODO/Trip.
-  - **Inspecteur télémétrie** dédié affichant les blocs `id=1` / `id=9` avec surbrillance en direct des octets modifiés.
+  - Routage vélo via **Valhalla OSM** (profil *Sécurisé* privilégiant pistes cyclables et voies vertes, choix *Équilibré* / *Direct*, fallback **OSRM Cycling**), **étapes intermédiaires (waypoints)** et **recalcul automatique hors-route**.
+  - **Dénivelé (`D+` / `D-`)** via Valhalla `/height` + **vérification d'autonomie batterie** avant le départ (*OK / Juste / Insuffisante*).
+  - **Projection turn-by-turn sur l'écran B02N** (`DST=0xF1`, `CMD=0x03`).
+- **Favoris (labels personnalisés : Home, Work…), historique récent & Import/Export GPX 1.1** :
+  - Import d'une trace `.gpx` (Komoot, Strava, EuroVelo…) avec synthèse automatique des virages pour le B02N.
+  - Export `.gpx` de tes trajets enregistrés et de tes itinéraires calculés.
+
+### Historique enrichi, sauvegarde & outils avancés
+- **Écran Détail du trajet** : tracé complet sur carte CyclOSM, courbes **Vitesse / PAS / Batterie / Altitude**, répartition du temps par niveau **PAS (0–5)** et bouton *Refaire ce parcours*.
+- **Sauvegarde & restauration locale JSON** : exporte/importe tes profils vélos, favoris, historique et trajets lors d'un changement de téléphone.
+- **Outils avancés (Réglages)** : lecture/écriture table écran `0x10`, test phare, calibration ODO/Trip et **Inspecteur télémétrie** (blocs `id=1`/`id=9` + consultation des codes d'erreur).
 
 ---
 
@@ -57,45 +71,30 @@ Application Android open-source (Kotlin + Jetpack Compose) permettant de communi
    sdk.dir=/chemin/vers/Android/Sdk
    bfiot.aesKey=VOTRE_CLE_16_CARACTERES
    ```
-   > `local.properties` est listé dans `.gitignore` et ne sera jamais versionné. En CI ou en ligne de commande, la clé peut aussi être passée via la variable d'environnement `BFIOT_AES_KEY`.
+   > `local.properties` et `keystore.properties` sont listés dans `.gitignore` et ne sont jamais versionnés. En CI ou en ligne de commande, la clé peut aussi être passée via la variable d'environnement `BFIOT_AES_KEY`.
 
 ---
 
-## Compiler et installer
+## Compiler, tester et publier
 
-### Via Android Studio
-1. Ouvrir le dossier du projet dans Android Studio.
-2. Laisser Gradle synchroniser le projet.
-3. Brancher votre téléphone en USB avec le **Débogage USB** activé, puis cliquer sur **Run (`app`)**.
-
-### En ligne de commande
+### En ligne de commande (JDK 17 requis)
 ```bash
+# Lancer les tests unitaires
+./gradlew :app:testDebugUnitTest
+
 # Compiler l'APK debug
 ./gradlew :app:assembleDebug
 
-# Lancer les tests unitaires (protocole BFIOT, télémétrie, projection B02N, parseur QR)
-./gradlew :app:testDebugUnitTest
+# Compiler l'APK release (minifié R8 et signé si keystore.properties est présent)
+./gradlew :app:assembleRelease
 
 # Installer directement sur un téléphone connecté en ADB
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
-L'APK généré se trouve dans : `app/build/outputs/apk/debug/app-debug.apk`.
-
----
-
-## Mise en route sur le vélo
-
-1. **Allumer l'écran B02N** du vélo et activer le **Bluetooth** (ainsi que la **Localisation** pour la carte GPS) sur le téléphone.
-2. Ouvrir l'application et accorder les permissions Bluetooth et Localisation demandées.
-3. Pour la première connexion :
-   - Cliquer sur **Scanner QR** sur l'écran d'accueil et viser le QR code du vélo — l'adresse MAC est extraite, mémorisée et la connexion démarre immédiatement.
-   - Ou cliquer sur l'icône loupe (**Scanner BLE**) pour détecter le vélo à proximité et le sélectionner.
-4. Une fois l'état passé à **CONNECTÉ** :
-   - L'onglet **Tableau** affiche la vitesse, le PAS, la batterie, le phare, l'ODO, le Trip et permet d'enregistrer un trajet.
-   - L'onglet **Carte** permet de taper une adresse, calculer un itinéraire vélo et cliquer sur **Projeter sur l'écran B02N** (ou **Tester flèche sur B02N** pour vérifier l'affichage à l'arrêt).
-   - L'onglet **Trajets** consulte l'historique sauvegardé localement.
-   - L'onglet **Réglages** donne accès à l'**Inspecteur télémétrie**, à la lecture/écriture de la table `0x10` et à la calibration ODO/Trip.
+### Intégration continue (GitHub Actions)
+Le workflow [.github/workflows/android-ci.yml](.github/workflows/android-ci.yml) exécute automatiquement les tests unitaires et compile l'APK à chaque push/PR sur `main`, et crée une **GitHub Release** avec l'APK release lors d'un tag `v*` (ex. `git tag v1.0.0 && git push origin v1.0.0`).
+Secrets GitHub optionnels : `BFIOT_AES_KEY`, `RELEASE_KEYSTORE_BASE64`, `RELEASE_KEYSTORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`.
 
 ---
 
@@ -103,33 +102,41 @@ L'APK généré se trouve dans : `app/build/outputs/apk/debug/app-debug.apk`.
 
 ```text
 app/src/main/java/com/example/virvolt/
-├── VirvoltApplication.kt           # Initialisation clé AES (BuildConfig), Room, BLE & GPS
+├── VirvoltApplication.kt             # Config osmdroid (User-Agent OSM), clé AES, Room, BLE & GPS
 ├── ble/
-│   ├── VirvoltClient.kt            # Client BLE GATT, auth AES-128, keepalive, R/W 0x10, nav 0xF1
-│   ├── BleScanner.kt               # Découverte BLE des écrans VIRVOLT / NUS
-│   ├── BikeQrParser.kt             # Extraction de la MAC depuis un QR code
-│   ├── TelemetryDecoder.kt         # Décodage blocs id=1 / id=9 + diff octets temps réel
-│   ├── DisplayRegisters.kt         # Schéma & lecture de la table écran 0x10
-│   └── B02nNavigationProtocol.kt   # Encodage trames projection navigation (DST=0xF1, CMD=0x03)
+│   ├── VirvoltClient.kt              # Client BLE GATT, auth AES-128, keepalive, R/W 0x10, nav 0xF1
+│   ├── BleScanner.kt                 # Découverte BLE des écrans VIRVOLT / NUS
+│   ├── BikeQrParser.kt               # Extraction de la MAC depuis un QR code
+│   ├── TelemetryDecoder.kt           # Décodage blocs id=1 / id=9 + diff octets temps réel
+│   ├── B02nFaultDecoder.kt           # Décodage en français des codes d'erreur Tongsheng / B02N
+│   ├── DisplayRegisters.kt           # Schéma & lecture de la table écran 0x10
+│   └── B02nNavigationProtocol.kt     # Encodage trames projection navigation (DST=0xF1, CMD=0x03)
 ├── data/local/
-│   ├── DevicePreferences.kt        # Préférences vélo (MAC, reconnexion, calibration)
-│   └── TripDatabase.kt             # Base Room (TripEntity, TripDao, VirvoltDatabase)
+│   ├── DevicePreferences.kt          # Préférences vélo, auto-trajet, auto-pause et guidage vocal
+│   ├── TripDatabase.kt               # Base Room v4 (TripEntity, SavedDestinationEntity, BikeProfileEntity)
+│   └── BackupCodec.kt                # Sauvegarde / restauration complète au format JSON
 ├── navigation/
-│   ├── GpsLocationTracker.kt       # Suivi GPS natif (LocationManager)
-│   └── RoutingService.kt           # Géocodage OSM Nominatim + itinéraire vélo OSRM
+│   ├── GpsLocationTracker.kt         # Suivi GPS natif (position, vitesse, cap, altitude)
+│   ├── RoutingService.kt             # Nominatim + Valhalla vélo sécurisé (waypoints, D+/D-) + fallback OSRM
+│   ├── GpxCodec.kt                   # Import / Export GPX 1.1 + synthèse virages B02N
+│   ├── BatteryRangeEstimator.kt      # Estimation autonomie km & faisabilité batterie d'un parcours
+│   ├── TripAutoControl.kt            # Automate démarrage auto et pause auto aux feux rouges
+│   ├── TripMetricsCodec.kt           # Échantillons vitesse / PAS / batterie / altitude & stats PAS
+│   ├── VoiceGuidancePlanner.kt       # Planificateur d'annonces vocales en français (3 paliers)
+│   └── VoiceGuidanceManager.kt       # Wrapper Android TextToSpeech avec audio ducking
+├── service/
+│   └── RideForegroundService.kt      # Foreground Service Android 14+ (location|connectedDevice)
 ├── ui/
-│   ├── MainActivity.kt             # Permissions runtime + Google QR Code Scanner
-│   ├── navigation/AppNavigation.kt # Navigation Compose (4 onglets + Scanner + Inspecteur)
-│   └── screens/                    # Dashboard, Scan, Map, Trips, Settings, TelemetryInspector
+│   ├── MainActivity.kt               # Permissions runtime (BLE, GPS, Notifications) & Scanner QR
+│   ├── navigation/AppNavigation.kt   # Navigation Compose (4 onglets + Scanner + Détail Trajet + Inspecteur)
+│   └── screens/                      # Dashboard, Map, Trips, TripDetail, Settings, Scan, TelemetryInspector
 └── utils/
-    ├── VirvoltViewModel.kt         # État global (StateFlow) BLE, télémétrie, trajets, navigation
+    ├── VirvoltViewModel.kt           # État global (StateFlow) BLE, trajets, profils, navigation, backup
     └── VirvoltViewModelFactory.kt
 ```
-
 
 ---
 
 ## Licence
 
 Ce projet est distribué sous licence **MIT** — voir le fichier [LICENSE](LICENSE) pour plus de détails.
-

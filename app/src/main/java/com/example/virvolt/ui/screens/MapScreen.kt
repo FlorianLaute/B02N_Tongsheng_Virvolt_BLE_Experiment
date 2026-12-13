@@ -1,6 +1,7 @@
 package com.example.virvolt.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.view.MotionEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -32,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
@@ -263,6 +265,10 @@ fun MapScreen(
         )
     }
 
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
+        configuration.screenWidthDp >= 600
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -278,14 +284,7 @@ fun MapScreen(
         },
         modifier = modifier
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+        val searchAndOptionsSection: @Composable () -> Unit = {
             // 1. Recherche d'adresse + raccourcis Favoris + profil vélo sécurisé + recalcul auto
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -604,15 +603,24 @@ fun MapScreen(
             }
 
             // 2. Vraie carte interactive OpenStreetMap / CyclOSM (pistes cyclables & voies vertes)
+        }
+
+        val mapSection: @Composable (Modifier) -> Unit = { mapCardModifier ->
             Card(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = mapCardModifier,
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF0B1120))
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.fillMaxSize()) {
                     Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(340.dp)
+                        modifier = if (isLandscape) {
+                            Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                        } else {
+                            Modifier
+                                .fillMaxWidth()
+                                .height(340.dp)
+                        }
                     ) {
                         InteractiveOsmMap(
                             gps = gps,
@@ -776,6 +784,9 @@ fun MapScreen(
             }
 
             // 3. Guidage actif & Projection vers l'écran B02N
+        }
+
+        val guidanceAndPlacesSection: @Composable () -> Unit = {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 colors = CardDefaults.cardColors(
@@ -1177,6 +1188,46 @@ fun MapScreen(
                         }
                     }
                 }
+            }
+        }
+
+        if (isLandscape) {
+            // Mode guidon / paysage : carte pleine hauteur à gauche, guidage B02N + recherche à droite
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                mapSection(
+                    Modifier
+                        .weight(1.2f)
+                        .fillMaxHeight()
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    guidanceAndPlacesSection()
+                    searchAndOptionsSection()
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                searchAndOptionsSection()
+                mapSection(Modifier.fillMaxWidth())
+                guidanceAndPlacesSection()
             }
         }
     }
