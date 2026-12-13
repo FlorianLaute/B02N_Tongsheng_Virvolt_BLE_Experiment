@@ -34,6 +34,18 @@ class DevicePreferences(context: Context) {
         get() = prefs.getInt(KEY_HEADLIGHT_OFFSET, 57)
         set(value) = prefs.edit().putInt(KEY_HEADLIGHT_OFFSET, value).apply()
 
+    var autoStartTrip: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_START_TRIP, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_START_TRIP, value).apply()
+
+    var autoPauseTrip: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_PAUSE_TRIP, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_PAUSE_TRIP, value).apply()
+
+    var voiceGuidanceEnabled: Boolean
+        get() = prefs.getBoolean(KEY_VOICE_GUIDANCE, true)
+        set(value) = prefs.edit().putBoolean(KEY_VOICE_GUIDANCE, value).apply()
+
     companion object {
         private const val PREFS_NAME = "virvolt_prefs"
         private const val KEY_DEVICE_ADDRESS = "last_device_address"
@@ -42,5 +54,8 @@ class DevicePreferences(context: Context) {
         private const val KEY_ODO_SCALE = "odo_scale_factor"
         private const val KEY_TRIP_SCALE = "trip_scale_factor"
         private const val KEY_HEADLIGHT_OFFSET = "headlight_offset"
+        private const val KEY_AUTO_START_TRIP = "auto_start_trip"
+        private const val KEY_AUTO_PAUSE_TRIP = "auto_pause_trip"
+        private const val KEY_VOICE_GUIDANCE = "voice_guidance_enabled"
     }
 }

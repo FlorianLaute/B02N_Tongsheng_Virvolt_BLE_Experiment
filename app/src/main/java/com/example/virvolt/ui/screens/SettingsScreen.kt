@@ -33,6 +33,9 @@ fun SettingsScreen(
     val isReading by viewModel.isReadingRegisters.collectAsState()
     val feedback by viewModel.registerFeedback.collectAsState()
     val autoReconnect by viewModel.autoReconnect.collectAsState()
+    val autoStartTrip by viewModel.autoStartTrip.collectAsState()
+    val autoPauseTrip by viewModel.autoPauseTrip.collectAsState()
+    val voiceGuidanceEnabled by viewModel.voiceGuidanceEnabled.collectAsState()
     val headlightOffset by viewModel.headlightOffset.collectAsState()
     val headlightOn by viewModel.headlightOn.collectAsState()
     val odoScale by viewModel.odoScaleFactor.collectAsState()
@@ -122,6 +125,90 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Inspecteur télémétrie (trames brutes)")
+                    }
+                }
+            }
+
+            // Mode conduite (téléphone dans la poche)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Mode conduite (téléphone en poche)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Un service actif en arrière-plan maintient automatiquement le GPS, le trajet et les flèches B02N même écran éteint.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF94A3B8)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Démarrage auto des trajets", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Démarre dès que le vélo roule (> 2,5 km/h)",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF94A3B8)
+                            )
+                        }
+                        Switch(
+                            checked = autoStartTrip,
+                            onCheckedChange = { viewModel.setAutoStartTrip(it) }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Pause auto aux feux rouges", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Met en pause à l'arrêt et reprend au redémarrage",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF94A3B8)
+                            )
+                        }
+                        Switch(
+                            checked = autoPauseTrip,
+                            onCheckedChange = { viewModel.setAutoPauseTrip(it) }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Guidage vocal (français)", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "Annonce les virages dans le casque / haut-parleur",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF94A3B8)
+                            )
+                        }
+                        Switch(
+                            checked = voiceGuidanceEnabled,
+                            onCheckedChange = { viewModel.setVoiceGuidanceEnabled(it) }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.testVoiceGuidance() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Tester la voix de guidage")
                     }
                 }
             }

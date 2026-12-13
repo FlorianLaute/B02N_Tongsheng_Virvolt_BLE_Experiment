@@ -21,6 +21,11 @@ import com.example.virvolt.navigation.GpsTrackState
 import com.example.virvolt.navigation.NavigationProjectionUpdate
 import com.example.virvolt.navigation.PlaceSuggestion
 import com.example.virvolt.navigation.RoutingService
+import com.example.virvolt.navigation.TripAutoAction
+import com.example.virvolt.navigation.TripAutoControl
+import com.example.virvolt.navigation.VoiceGuidanceManager
+import com.example.virvolt.navigation.VoiceGuidancePlanner
+import com.example.virvolt.service.RideForegroundService
 import java.util.Locale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -50,8 +55,12 @@ data class NavigationUiState(
 
 data class ActiveTripState(
     val isRecording: Boolean = false,
+    val isPaused: Boolean = false,
+    val autoPaused: Boolean = false,
+    val startedAutomatically: Boolean = false,
     val startTimeMs: Long = 0L,
     val elapsedSec: Long = 0L,
+    val pausedSec: Long = 0L,
     val distanceKm: Float = 0f,
     val maxSpeedKmh: Float = 0f,
     val avgSpeedKmh: Float = 0f,
@@ -89,6 +98,23 @@ class VirvoltViewModel(
     private var rerouteJob: Job? = null
     private var consecutiveOffRouteCount: Int = 0
     private var lastRerouteTimestampMs: Long = 0L
+
+    private val tripAutoControl = TripAutoControl()
+    private val voicePlanner = VoiceGuidancePlanner()
+    private val voiceGuidance = VoiceGuidanceManager(app)
+    private var activeMovingMs: Long = 0L
+    private var accumulatedPausedMs: Long = 0L
+    private var lastTripTickMs: Long = 0L
+    private var lastForegroundNotifMs: Long = 0L
+
+    private val _autoStartTrip = MutableStateFlow(prefs.autoStartTrip)
+    val autoStartTrip: StateFlow<Boolean> = _autoStartTrip.asStateFlow()
+
+    private val _autoPauseTrip = MutableStateFlow(prefs.autoPauseTrip)
+    val autoPauseTrip: StateFlow<Boolean> = _autoPauseTrip.asStateFlow()
+
+    private val _voiceGuidanceEnabled = MutableStateFlow(prefs.voiceGuidanceEnabled)
+    val voiceGuidanceEnabled: StateFlow<Boolean> = _voiceGuidanceEnabled.asStateFlow()
 
     // --- BLE Scanner & sélection ---
     val scannedDevices: StateFlow<List<ScannedBleDevice>> = bleScanner.devices
@@ -183,6 +209,12 @@ class VirvoltViewModel(
     private fun observeGpsForNavigation() {
         viewModelScope.launch {
             gpsTracker.state.collect { gps ->
+                // Évaluer le démarrage / la pause automatique du trajet sur chaque mise à jour GPS
+                evaluateAutoTripControl(_telemetry.value, gps)
+                if (_activeTrip.value.isRecording) {
+                    updateActiveTripMetrics(_telemetry.value, gps)
+                }
+
                 val ui = _navigationUi.value
                 val activeRoute = ui.route ?: return@collect
                 val lat = gps.latitude ?: return@collect
@@ -199,6 +231,14 @@ class VirvoltViewModel(
                     currentStepIndex = update.currentStepIndex,
                     projection = update
                 )
+
+                if (_voiceGuidanceEnabled.value) {
+                    voicePlanner.onNavigationUpdate(update)?.let { phrase ->
+                        voiceGuidance.speak(phrase)
+                    }
+                }
+
+                syncForegroundService(force = false)
 
                 if (update.isOffRoute && !update.arrived && ui.autoRerouteEnabled) {
                     consecutiveOffRouteCount += 1
@@ -279,6 +319,36 @@ class VirvoltViewModel(
         virvoltClient?.autoReconnectEnabled = enabled
     }
 
+    fun setAutoStartTrip(enabled: Boolean) {
+        prefs.autoStartTrip = enabled
+        _autoStartTrip.value = enabled
+        if (!enabled) {
+            tripAutoControl.resetTimers()
+        }
+    }
+
+    fun setAutoPauseTrip(enabled: Boolean) {
+        prefs.autoPauseTrip = enabled
+        _autoPauseTrip.value = enabled
+        if (!enabled && _activeTrip.value.isRecording && _activeTrip.value.autoPaused) {
+            setTripPaused(paused = false, auto = false)
+        }
+    }
+
+    fun setVoiceGuidanceEnabled(enabled: Boolean) {
+        prefs.voiceGuidanceEnabled = enabled
+        _voiceGuidanceEnabled.value = enabled
+        if (!enabled) {
+            voiceGuidance.stopSpeaking()
+        }
+    }
+
+    fun testVoiceGuidance() {
+        voiceGuidance.speak(
+            "Guidage vocal Virvolt actif. Dans 150 mètres, tournez à droite sur la piste cyclable."
+        )
+    }
+
     private fun attachClientForAddress(address: String) {
         clientObserversJob?.cancel()
         if (address.isBlank()) {
@@ -306,6 +376,7 @@ class VirvoltViewModel(
             launch {
                 client.connectionState.collect { state ->
                     _connectionState.value = state
+                    syncForegroundService(force = true)
                 }
             }
             launch {
@@ -323,6 +394,7 @@ class VirvoltViewModel(
                     batch.forEach { data ->
                         val decoded = telemetryDecoder.onTelemetry(data)
                         _telemetry.value = decoded
+                        evaluateAutoTripControl(decoded, gpsState.value)
                         updateActiveTripMetrics(decoded, gpsState.value)
                     }
                 }
@@ -480,9 +552,9 @@ class VirvoltViewModel(
         _registerFeedback.value = "Coefficients mis à jour (ODO=$odoScale, Trip=$tripScale)"
     }
 
-    // --- Enregistrement de trajet (Room) ---
+    // --- Enregistrement de trajet (Room) & Auto-start / Auto-pause ---
 
-    fun startTripRecording() {
+    fun startTripRecording(startedAutomatically: Boolean = false) {
         if (_activeTrip.value.isRecording) return
 
         val now = System.currentTimeMillis()
@@ -493,10 +565,19 @@ class VirvoltViewModel(
             gpsTracker.startTracking()
         }
 
+        tripAutoControl.resetTimers()
+        activeMovingMs = 0L
+        accumulatedPausedMs = 0L
+        lastTripTickMs = now
+
         _activeTrip.value = ActiveTripState(
             isRecording = true,
+            isPaused = false,
+            autoPaused = false,
+            startedAutomatically = startedAutomatically,
             startTimeMs = now,
             elapsedSec = 0L,
+            pausedSec = 0L,
             distanceKm = 0f,
             maxSpeedKmh = 0f,
             avgSpeedKmh = 0f,
@@ -504,29 +585,67 @@ class VirvoltViewModel(
             startGpsDistanceKm = currentGpsDist
         )
 
+        syncForegroundService(force = true)
+
         tripTimerJob?.cancel()
         tripTimerJob = viewModelScope.launch {
             while (isActive && _activeTrip.value.isRecording) {
                 delay(1000L)
+                evaluateAutoTripControl(_telemetry.value, gpsState.value)
                 updateActiveTripMetrics(_telemetry.value, gpsState.value)
+                syncForegroundService(force = false)
             }
         }
+    }
+
+    fun toggleTripPause() {
+        val trip = _activeTrip.value
+        if (!trip.isRecording) return
+        tripAutoControl.resetTimers()
+        setTripPaused(paused = !trip.isPaused, auto = false)
+    }
+
+    private fun setTripPaused(paused: Boolean, auto: Boolean) {
+        val trip = _activeTrip.value
+        if (!trip.isRecording || trip.isPaused == paused) return
+        val now = System.currentTimeMillis()
+        val delta = (now - lastTripTickMs).coerceIn(0L, 10_000L)
+        if (trip.isPaused) {
+            accumulatedPausedMs += delta
+        } else {
+            activeMovingMs += delta
+        }
+        lastTripTickMs = now
+
+        _activeTrip.value = trip.copy(
+            isPaused = paused,
+            autoPaused = paused && auto,
+            elapsedSec = activeMovingMs / 1000L,
+            pausedSec = accumulatedPausedMs / 1000L
+        )
+        syncForegroundService(force = true)
     }
 
     fun stopAndSaveTrip() {
         val current = _activeTrip.value
         if (!current.isRecording) return
 
+        val now = System.currentTimeMillis()
+        tripAutoControl.onManualStop(now)
         tripTimerJob?.cancel()
         tripTimerJob = null
 
-        val endTimeMs = System.currentTimeMillis()
-        val durationSec = ((endTimeMs - current.startTimeMs) / 1000L).coerceAtLeast(1L)
+        val delta = (now - lastTripTickMs).coerceIn(0L, 10_000L)
+        if (!current.isPaused) {
+            activeMovingMs += delta
+        }
+
+        val durationSec = (activeMovingMs / 1000L).coerceAtLeast(1L)
         val avgSpeed = if (durationSec > 0L) (current.distanceKm / (durationSec / 3600f)) else 0f
 
         val entity = TripEntity(
             startTimeMs = current.startTimeMs,
-            endTimeMs = endTimeMs,
+            endTimeMs = now,
             durationSec = durationSec,
             distanceKm = current.distanceKm,
             maxSpeedKmh = current.maxSpeedKmh,
@@ -536,7 +655,11 @@ class VirvoltViewModel(
             deviceAddress = _selectedDeviceAddress.value
         )
 
+        activeMovingMs = 0L
+        accumulatedPausedMs = 0L
+        lastTripTickMs = 0L
         _activeTrip.value = ActiveTripState(isRecording = false)
+        syncForegroundService(force = true)
 
         viewModelScope.launch {
             tripDao.insert(entity)
@@ -555,11 +678,60 @@ class VirvoltViewModel(
         }
     }
 
+    private fun resolveSpeedForAutoControl(decoded: DecodedTelemetry, gps: GpsTrackState): Pair<Float, Boolean> {
+        return if (_connectionState.value == ConnectionState.CONNECTED) {
+            decoded.speedKmh to true
+        } else {
+            val reliable = gps.latitude != null && (gps.accuracyMeters ?: 999f) <= 25f
+            gps.gpsSpeedKmh to reliable
+        }
+    }
+
+    private fun evaluateAutoTripControl(decoded: DecodedTelemetry, gps: GpsTrackState) {
+        val trip = _activeTrip.value
+        val (speedKmh, reliable) = resolveSpeedForAutoControl(decoded, gps)
+        val action = tripAutoControl.evaluate(
+            speedKmh = speedKmh,
+            nowMs = System.currentTimeMillis(),
+            isRecording = trip.isRecording,
+            isPaused = trip.isPaused,
+            autoStartEnabled = _autoStartTrip.value,
+            autoPauseEnabled = _autoPauseTrip.value,
+            speedReliable = reliable
+        )
+        when (action) {
+            TripAutoAction.AUTO_START -> {
+                Log.i(TAG, "Démarrage automatique du trajet (vitesse=${"%.1f".format(speedKmh)} km/h)")
+                startTripRecording(startedAutomatically = true)
+            }
+            TripAutoAction.AUTO_PAUSE -> {
+                Log.i(TAG, "Pause automatique du trajet (arrêt détecté)")
+                setTripPaused(paused = true, auto = true)
+            }
+            TripAutoAction.AUTO_RESUME -> {
+                Log.i(TAG, "Reprise automatique du trajet (vitesse=${"%.1f".format(speedKmh)} km/h)")
+                setTripPaused(paused = false, auto = false)
+            }
+            TripAutoAction.NONE -> Unit
+        }
+    }
+
     private fun updateActiveTripMetrics(decoded: DecodedTelemetry, gps: GpsTrackState) {
         val trip = _activeTrip.value
         if (!trip.isRecording) return
 
-        val elapsedSec = ((System.currentTimeMillis() - trip.startTimeMs) / 1000L).coerceAtLeast(1L)
+        val now = System.currentTimeMillis()
+        val delta = (now - lastTripTickMs).coerceIn(0L, 10_000L)
+        lastTripTickMs = now
+        if (trip.isPaused) {
+            accumulatedPausedMs += delta
+        } else {
+            activeMovingMs += delta
+        }
+
+        val movingSec = activeMovingMs / 1000L
+        val pausedSec = accumulatedPausedMs / 1000L
+
         val bleDeltaKm = if (trip.startOdoRaw != null && decoded.rawOdometer != null) {
             ((decoded.rawOdometer - trip.startOdoRaw).coerceAtLeast(0L)) * _odoScaleFactor.value
         } else {
@@ -568,16 +740,82 @@ class VirvoltViewModel(
         val gpsDeltaKm = (gps.gpsDistanceKm - trip.startGpsDistanceKm).coerceAtLeast(0f)
         val distanceKm = maxOf(bleDeltaKm, gpsDeltaKm)
 
-        val currentSpeed = maxOf(decoded.speedKmh, gps.gpsSpeedKmh)
-        val maxSpeed = maxOf(trip.maxSpeedKmh, currentSpeed)
-        val avgSpeed = if (elapsedSec > 0L) distanceKm / (elapsedSec / 3600f) else 0f
+        val currentSpeed = if (_connectionState.value == ConnectionState.CONNECTED) {
+            decoded.speedKmh
+        } else {
+            gps.gpsSpeedKmh
+        }
+        val maxSpeed = if (trip.isPaused) trip.maxSpeedKmh else maxOf(trip.maxSpeedKmh, currentSpeed)
+        val avgSpeed = if (movingSec > 0L) distanceKm / (movingSec / 3600f) else 0f
 
         _activeTrip.value = trip.copy(
-            elapsedSec = elapsedSec,
+            elapsedSec = movingSec,
+            pausedSec = pausedSec,
             distanceKm = distanceKm,
             maxSpeedKmh = maxSpeed,
             avgSpeedKmh = avgSpeed
         )
+    }
+
+    private fun syncForegroundService(force: Boolean) {
+        val trip = _activeTrip.value
+        val nav = _navigationUi.value
+        val connected = _connectionState.value == ConnectionState.CONNECTED
+
+        val shouldRun = trip.isRecording || nav.isProjectingToBike || nav.route != null || connected
+        if (!shouldRun) {
+            RideForegroundService.stop(app)
+            lastForegroundNotifMs = 0L
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (!force && RideForegroundService.isRunning && now - lastForegroundNotifMs < 2_000L) {
+            return
+        }
+        lastForegroundNotifMs = now
+
+        val speedKmh = if (connected) _telemetry.value.speedKmh else gpsState.value.gpsSpeedKmh
+        val proj = nav.projection
+        val title = when {
+            nav.isProjectingToBike && proj != null ->
+                "Guidage B02N · ${formatNotificationMeters(proj.curStepRetainDistance)}"
+            nav.route != null && proj != null ->
+                "Navigation vélo · ${formatNotificationMeters(proj.curStepRetainDistance)}"
+            trip.isRecording && trip.isPaused ->
+                "Trajet vélo · En pause"
+            trip.isRecording ->
+                "Trajet vélo · ${String.format(Locale.US, "%.2f km", trip.distanceKm)}"
+            else ->
+                "Virvolt B02N · Connecté"
+        }
+
+        val bodyParts = buildList {
+            if (proj != null && nav.route != null) {
+                add(proj.currentInstruction)
+            }
+            add(String.format(Locale.US, "%.1f km/h", speedKmh))
+            if (trip.isRecording) {
+                val mins = trip.elapsedSec / 60L
+                val secs = trip.elapsedSec % 60L
+                add(String.format(Locale.US, "%.2f km (%02d:%02d)", trip.distanceKm, mins, secs))
+            }
+            _telemetry.value.batteryPercent?.let { add("Bat $it%") }
+        }
+
+        RideForegroundService.startOrUpdate(
+            context = app,
+            title = title,
+            body = bodyParts.joinToString(" · ")
+        )
+    }
+
+    private fun formatNotificationMeters(meters: Int): String {
+        return if (meters >= 1000) {
+            String.format(Locale.US, "%.1f km", meters / 1000f)
+        } else {
+            "$meters m"
+        }
     }
 
     // --- GPS & Navigation + Projection B02N ---
@@ -689,6 +927,7 @@ class VirvoltViewModel(
             val routeResult = RoutingService.fetchCyclingRoute(currentLat, currentLon, place, profile)
             routeResult.fold(
                 onSuccess = { route ->
+                    voicePlanner.reset()
                     val initialProjection = RoutingService.computeProjectionUpdate(
                         route = route,
                         currentLat = currentLat,
@@ -702,6 +941,7 @@ class VirvoltViewModel(
                         projection = initialProjection,
                         statusMessage = "${route.engineName} : ${route.steps.size} étapes (${route.totalDistanceMeters} m)"
                     )
+                    syncForegroundService(force = true)
                 },
                 onFailure = { err ->
                     _navigationUi.value = _navigationUi.value.copy(
@@ -720,6 +960,9 @@ class VirvoltViewModel(
         rerouteJob?.cancel()
         rerouteJob = viewModelScope.launch {
             Log.i(TAG, "Hors itinéraire (${offRouteMeters}m) -> recalcul automatique (${profile.shortLabel})")
+            if (_voiceGuidanceEnabled.value) {
+                voiceGuidance.speak("Hors itinéraire, recalcul en cours.")
+            }
             _navigationUi.value = _navigationUi.value.copy(
                 isRerouting = true,
                 statusMessage = "Hors itinéraire (${offRouteMeters} m) — recalcul ${profile.shortLabel}..."
@@ -728,6 +971,7 @@ class VirvoltViewModel(
             val routeResult = RoutingService.fetchCyclingRoute(fromLat, fromLon, destination, profile)
             routeResult.fold(
                 onSuccess = { newRoute ->
+                    voicePlanner.reset()
                     val proj = RoutingService.computeProjectionUpdate(
                         route = newRoute,
                         currentLat = fromLat,
@@ -743,6 +987,10 @@ class VirvoltViewModel(
                         rerouteCount = newCount,
                         statusMessage = "Itinéraire recalculé (#$newCount · ${newRoute.engineName})"
                     )
+                    if (_voiceGuidanceEnabled.value) {
+                        voiceGuidance.speak("Nouvel itinéraire calculé.")
+                    }
+                    syncForegroundService(force = true)
                     // Pousser immédiatement la nouvelle direction sur l'écran B02N si projection active
                     val client = virvoltClient
                     if (_navigationUi.value.isProjectingToBike && client != null && client.isConnected()) {
@@ -799,10 +1047,15 @@ class VirvoltViewModel(
                 return@launch
             }
 
+            voicePlanner.reset()
             _navigationUi.value = _navigationUi.value.copy(
                 isProjectingToBike = true,
                 statusMessage = "Projection active sur l'écran B02N !"
             )
+            syncForegroundService(force = true)
+            if (_voiceGuidanceEnabled.value) {
+                voiceGuidance.speak("Guidage vélo démarré vers ${route.destinationName}.")
+            }
 
             delay(250L)
 
@@ -913,11 +1166,13 @@ class VirvoltViewModel(
     fun stopBikeNavigationProjection() {
         navigationProjectionJob?.cancel()
         navigationProjectionJob = null
+        voiceGuidance.stopSpeaking()
         val client = virvoltClient
         _navigationUi.value = _navigationUi.value.copy(
             isProjectingToBike = false,
             statusMessage = "Projection navigation arrêtée"
         )
+        syncForegroundService(force = true)
         if (client != null && client.isConnected()) {
             viewModelScope.launch {
                 client.stopNavigationProjection()
@@ -929,12 +1184,14 @@ class VirvoltViewModel(
         rerouteJob?.cancel()
         rerouteJob = null
         consecutiveOffRouteCount = 0
+        voicePlanner.reset()
         stopBikeNavigationProjection()
         gpsTracker.clearTargetWaypoint()
         _navigationUi.value = NavigationUiState(
             selectedProfile = _navigationUi.value.selectedProfile,
             autoRerouteEnabled = _navigationUi.value.autoRerouteEnabled
         )
+        syncForegroundService(force = true)
     }
 
     // --- Historique & Favoris de destinations (Room) ---
@@ -1080,6 +1337,8 @@ class VirvoltViewModel(
         tripTimerJob?.cancel()
         navigationProjectionJob?.cancel()
         rerouteJob?.cancel()
+        voiceGuidance.shutdown()
+        RideForegroundService.stop(app)
         bleScanner.stopScan()
         gpsTracker.stopTracking()
         disconnect()

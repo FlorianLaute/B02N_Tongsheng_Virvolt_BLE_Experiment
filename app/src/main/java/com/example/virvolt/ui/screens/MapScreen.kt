@@ -109,6 +109,7 @@ fun MapScreen(
     val connectionState by viewModel.connectionState.collectAsState()
     val favorites by viewModel.favoriteDestinations.collectAsState()
     val recentHistory by viewModel.recentDestinations.collectAsState()
+    val voiceGuidanceEnabled by viewModel.voiceGuidanceEnabled.collectAsState()
 
     val isBikeConnected = connectionState == ConnectionState.CONNECTED
     var addressQuery by remember { mutableStateOf("") }
@@ -339,6 +340,25 @@ fun MapScreen(
                         Switch(
                             checked = navUi.autoRerouteEnabled,
                             onCheckedChange = { viewModel.setAutoRerouteEnabled(it) }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Guidage vocal (français)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFCBD5E1),
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        )
+                        Switch(
+                            checked = voiceGuidanceEnabled,
+                            onCheckedChange = { viewModel.setVoiceGuidanceEnabled(it) }
                         )
                     }
 

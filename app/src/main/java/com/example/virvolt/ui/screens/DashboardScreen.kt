@@ -40,6 +40,7 @@ fun DashboardScreen(
     val rssi by viewModel.rssi.collectAsState()
     val telemetry by viewModel.telemetry.collectAsState()
     val activeTrip by viewModel.activeTrip.collectAsState()
+    val autoStartTrip by viewModel.autoStartTrip.collectAsState()
     val gpsState by viewModel.gpsState.collectAsState()
     val headlightOn by viewModel.headlightOn.collectAsState()
 
@@ -314,28 +315,56 @@ fun DashboardScreen(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val tripLabel = when {
+                            activeTrip.isRecording && activeTrip.isPaused && activeTrip.autoPaused ->
+                                "En pause (auto)"
+                            activeTrip.isRecording && activeTrip.isPaused ->
+                                "En pause"
+                            activeTrip.isRecording && activeTrip.startedAutomatically ->
+                                "Trajet auto"
+                            activeTrip.isRecording ->
+                                "Trajet en cours"
+                            autoStartTrip ->
+                                "Trajet (auto)"
+                            else ->
+                                "Trajet"
+                        }
+                        val tripColor = when {
+                            activeTrip.isRecording && activeTrip.isPaused -> Color(0xFFFBBF24)
+                            activeTrip.isRecording -> Color(0xFF4ADE80)
+                            else -> MaterialTheme.colorScheme.onSurface
+                        }
                         Text(
-                            text = if (activeTrip.isRecording) "Trajet en cours" else "Trajet",
+                            text = tripLabel,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
-                            color = if (activeTrip.isRecording) Color(0xFF4ADE80) else MaterialTheme.colorScheme.onSurface,
+                            color = tripColor,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
                         if (activeTrip.isRecording) {
+                            OutlinedButton(
+                                onClick = { viewModel.toggleTripPause() },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                AdaptiveSingleLineText(
+                                    text = if (activeTrip.isPaused) "Reprendre" else "Pause",
+                                    maxFontSize = 12.sp
+                                )
+                            }
                             Button(
                                 onClick = { viewModel.stopAndSaveTrip() },
                                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                             ) {
                                 AdaptiveSingleLineText(
                                     text = "Arrêter",
                                     color = Color.White,
-                                    maxFontSize = 13.sp
+                                    maxFontSize = 12.sp
                                 )
                             }
                         } else {
@@ -363,7 +392,7 @@ fun DashboardScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             BottomStatItem(
-                                label = "DURÉE",
+                                label = if (activeTrip.pausedSec > 0L) "ROULAGE" else "DURÉE",
                                 value = formatDuration(activeTrip.elapsedSec)
                             )
                             BottomStatItem(
@@ -378,6 +407,13 @@ fun DashboardScreen(
                                     activeTrip.avgSpeedKmh,
                                     activeTrip.maxSpeedKmh
                                 )
+                            )
+                        }
+                        if (activeTrip.pausedSec > 0L) {
+                            Text(
+                                text = "Temps en pause cumulé : ${formatDuration(activeTrip.pausedSec)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF94A3B8)
                             )
                         }
                     }
