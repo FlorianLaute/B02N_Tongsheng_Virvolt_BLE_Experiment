@@ -46,7 +46,8 @@ import com.example.virvolt.navigation.CyclingRoute
 import com.example.virvolt.navigation.GpsTrackState
 import com.example.virvolt.utils.VirvoltViewModel
 import org.osmdroid.events.MapEventsReceiver
-import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.tileprovider.MapTileProviderBasic
+import org.osmdroid.tileprovider.tilesource.TileSourcePolicy
 import org.osmdroid.tileprovider.tilesource.XYTileSource
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
@@ -70,6 +71,22 @@ private val CYCLOSM_TILE_SOURCE = XYTileSource(
         "https://c.tile-cyclosm.openstreetmap.fr/cyclosm/"
     ),
     "© OpenStreetMap contributors, CyclOSM"
+)
+
+private val OSM_STANDARD_TILE_SOURCE = XYTileSource(
+    "OSMStandard",
+    0,
+    19,
+    256,
+    ".png",
+    arrayOf("https://tile.openstreetmap.org/"),
+    "© OpenStreetMap contributors",
+    TileSourcePolicy(
+        2,
+        TileSourcePolicy.FLAG_NO_BULK or
+            TileSourcePolicy.FLAG_NO_PREVENTIVE or
+            TileSourcePolicy.FLAG_USER_AGENT_MEANINGFUL
+    )
 )
 
 private data class FavoriteDialogDraft(
@@ -314,7 +331,10 @@ fun MapScreen(
                         Text(
                             text = "Recalcul automatique si hors-route",
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFCBD5E1)
+                            color = Color(0xFFCBD5E1),
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
                         )
                         Switch(
                             checked = navUi.autoRerouteEnabled,
@@ -449,12 +469,14 @@ fun MapScreen(
                         shape = MaterialTheme.shapes.extraSmall,
                         modifier = Modifier
                             .align(Alignment.BottomStart)
-                            .padding(8.dp)
+                            .padding(start = 8.dp, end = 64.dp, bottom = 8.dp)
                     ) {
                         Text(
-                            text = "© OpenStreetMap · CyclOSM · Appui long = destination",
+                            text = "© OSM · CyclOSM · Appui long = destination",
                             fontSize = 9.sp,
                             color = Color(0xFFE2E8F0),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
@@ -978,10 +1000,12 @@ private fun InteractiveOsmMap(
     val onLongPressState = rememberUpdatedState(onLongPressCoordinate)
 
     val mapView = remember {
-        MapView(context).apply {
-            setTileSource(CYCLOSM_TILE_SOURCE)
+        MapView(context, MapTileProviderBasic(context, CYCLOSM_TILE_SOURCE)).apply {
+            setUseDataConnection(true)
             setMultiTouchControls(true)
             isTilesScaledToDpi = true
+            overlayManager.tilesOverlay.loadingBackgroundColor = Color(0xFF1E293B).toArgb()
+            overlayManager.tilesOverlay.loadingLineColor = Color(0xFF334155).toArgb()
             controller.setZoom(15.0)
             controller.setCenter(GeoPoint(48.8566, 2.3522))
 
@@ -1070,7 +1094,7 @@ private fun InteractiveOsmMap(
     }
 
     LaunchedEffect(useCyclOsm) {
-        mapView.setTileSource(if (useCyclOsm) CYCLOSM_TILE_SOURCE else TileSourceFactory.MAPNIK)
+        mapView.setTileSource(if (useCyclOsm) CYCLOSM_TILE_SOURCE else OSM_STANDARD_TILE_SOURCE)
         mapView.invalidate()
     }
 

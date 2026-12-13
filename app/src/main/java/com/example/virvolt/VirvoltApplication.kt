@@ -40,10 +40,14 @@ class VirvoltApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         val osmConfig = Configuration.getInstance()
-        osmConfig.userAgentValue = "$packageName/1.0"
-        val osmBase = File(cacheDir, "osmdroid")
+        osmConfig.load(this, getSharedPreferences("osmdroid_prefs", MODE_PRIVATE))
+        // User-Agent conforme aux règles OSM (les serveurs OSM bloquent com.example.*)
+        osmConfig.userAgentValue =
+            "B02N-Virvolt-BLE-Navigator/1.0 (+https://github.com/FlorianLaute/B02N_Tongsheng_Virvolt_BLE_Experiment)"
+        val osmBase = File(cacheDir, "osmdroid").apply { mkdirs() }
+        val osmTiles = File(osmBase, "tiles_v2").apply { mkdirs() }
         osmConfig.osmdroidBasePath = osmBase
-        osmConfig.osmdroidTileCache = File(osmBase, "tiles")
+        osmConfig.osmdroidTileCache = osmTiles
 
         devicePreferences = DevicePreferences(this)
         database = VirvoltDatabase.getInstance(this)
