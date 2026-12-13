@@ -1,0 +1,394 @@
+package com.example.virvolt.ui.screens
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import com.example.virvolt.ble.ConnectionState
+import com.example.virvolt.ble.DisplayRegisterEntry
+import com.example.virvolt.utils.VirvoltViewModel
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    viewModel: VirvoltViewModel,
+    onOpenScanner: () -> Unit,
+    onOpenTelemetryInspector: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val connectionState by viewModel.connectionState.collectAsState()
+    val registers by viewModel.displayRegisters.collectAsState()
+    val isReading by viewModel.isReadingRegisters.collectAsState()
+    val feedback by viewModel.registerFeedback.collectAsState()
+    val autoReconnect by viewModel.autoReconnect.collectAsState()
+    val headlightOffset by viewModel.headlightOffset.collectAsState()
+    val headlightOn by viewModel.headlightOn.collectAsState()
+    val odoScale by viewModel.odoScaleFactor.collectAsState()
+    val tripScale by viewModel.tripScaleFactor.collectAsState()
+    val selectedAddress by viewModel.selectedDeviceAddress.collectAsState()
+
+    val isConnected = connectionState == ConnectionState.CONNECTED
+
+    var odoScaleText by remember(odoScale) { mutableStateOf(odoScale.toString()) }
+    var tripScaleText by remember(tripScale) { mutableStateOf(tripScale.toString()) }
+    var headlightOffsetText by remember(headlightOffset) { mutableStateOf(headlightOffset.toString()) }
+    var probeOffsetText by remember { mutableStateOf("51") }
+    var probeValueText by remember { mutableStateOf("1") }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Réglages B02N (table 0x10)") }
+            )
+        },
+        modifier = modifier
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (feedback != null) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF172554)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = feedback!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF93C5FD),
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+
+            // Connexion & Vélo
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Connexion BLE",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "MAC actuelle : $selectedAddress",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF94A3B8)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Reconnexion automatique", style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = autoReconnect,
+                            onCheckedChange = { viewModel.setAutoReconnect(it) }
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenScanner,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Scanner / Changer de vélo BLE")
+                    }
+                    OutlinedButton(
+                        onClick = onOpenTelemetryInspector,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Inspecteur télémétrie (trames brutes)")
+                    }
+                }
+            }
+
+            // Phare (test et réglage de l'offset)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Commande Phare (table 0x10)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Protocole §11 : l'offset exact du phare est à confirmer (candidat par défaut : 57). Ajuste l'offset et teste ON/OFF lorsque le vélo est connecté.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF94A3B8)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = headlightOffsetText,
+                            onValueChange = { text ->
+                                headlightOffsetText = text.filter { it.isDigit() }
+                                headlightOffsetText.toIntOrNull()?.let { viewModel.setHeadlightOffset(it) }
+                            },
+                            label = { Text("Offset") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier.width(100.dp)
+                        )
+                        Button(
+                            onClick = { viewModel.toggleHeadlight() },
+                            enabled = isConnected,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = null,
+                                tint = if (headlightOn) Color(0xFFFBBF24) else MaterialTheme.colorScheme.onPrimary
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (headlightOn) "Éteindre (0x00)" else "Allumer (0x01)")
+                        }
+                    }
+                }
+            }
+
+            // Calibration des coefficients distance (§9)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Calibration distances (ODO / Trip)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = odoScaleText,
+                            onValueChange = { odoScaleText = it },
+                            label = { Text("Coeff ODO") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = tripScaleText,
+                            onValueChange = { tripScaleText = it },
+                            label = { Text("Coeff Trip") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            val odo = odoScaleText.toFloatOrNull()
+                            val trip = tripScaleText.toFloatOrNull()
+                            if (odo != null && trip != null) {
+                                viewModel.updateCalibrationScales(odo, trip)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Appliquer les coefficients")
+                    }
+                }
+            }
+
+            // Lecture / écriture manuelle sécurisée (table 0x10 uniquement)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Test registre table 0x10 (1 octet)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Restreint à la table 0x10 (écran) pour ne jamais couper le lien BLE.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF94A3B8)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = probeOffsetText,
+                            onValueChange = { probeOffsetText = it.filter { c -> c.isDigit() } },
+                            label = { Text("Offset (0..255)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = probeValueText,
+                            onValueChange = { probeValueText = it.filter { c -> c.isDigit() } },
+                            label = { Text("Valeur (0..255)") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                probeOffsetText.toIntOrNull()?.let { viewModel.readSingleRegister(it, 1) }
+                            },
+                            enabled = isConnected,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Lire (READ)")
+                        }
+                        Button(
+                            onClick = {
+                                val off = probeOffsetText.toIntOrNull()
+                                val value = probeValueText.toIntOrNull()
+                                if (off != null && value != null) {
+                                    viewModel.writeRegisterByte(off, value)
+                                }
+                            },
+                            enabled = isConnected,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Écrire (WRITE)")
+                        }
+                    }
+                }
+            }
+
+            // Dump complet de la table 0x10
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Registres connus (table 0x10)",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Button(
+                            onClick = { viewModel.readAllDisplayRegisters() },
+                            enabled = isConnected && !isReading,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            if (isReading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text("Tout lire")
+                        }
+                    }
+
+                    registers.forEach { entry ->
+                        RegisterRow(
+                            entry = entry,
+                            canRead = isConnected && !isReading,
+                            onRead = { viewModel.readSingleRegister(entry.offset, entry.length) }
+                        )
+                        Divider(color = Color(0xFF334155))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RegisterRow(
+    entry: DisplayRegisterEntry,
+    canRead: Boolean,
+    onRead: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "off ${entry.offset} (${entry.length}B) · ${entry.label}",
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "${entry.decodedPreview()}  [${entry.hexValue()}]",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = if (entry.rawBytes != null) Color(0xFF4ADE80) else Color(0xFF64748B)
+            )
+        }
+        TextButton(
+            onClick = onRead,
+            enabled = canRead
+        ) {
+            Text("Lire")
+        }
+    }
+}

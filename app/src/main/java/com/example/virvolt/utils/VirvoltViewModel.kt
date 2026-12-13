@@ -1,0 +1,793 @@
+package com.example.virvolt.utils
+
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.viewModelScope
+import com.example.virvolt.VirvoltApplication
+import com.example.virvolt.ble.B02nNavIcon
+import com.example.virvolt.ble.BikeQrParser
+import com.example.virvolt.ble.ConnectionState
+import com.example.virvolt.ble.DecodedTelemetry
+import com.example.virvolt.ble.DisplayRegisterEntry
+import com.example.virvolt.ble.DisplayRegisters
+import com.example.virvolt.ble.ScannedBleDevice
+import com.example.virvolt.ble.TelemetryDecoder
+import com.example.virvolt.ble.VirvoltClient
+import com.example.virvolt.data.local.TripEntity
+import com.example.virvolt.navigation.CyclingRoute
+import com.example.virvolt.navigation.GpsTrackState
+import com.example.virvolt.navigation.NavigationProjectionUpdate
+import com.example.virvolt.navigation.PlaceSuggestion
+import com.example.virvolt.navigation.RoutingService
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+data class NavigationUiState(
+    val isSearching: Boolean = false,
+    val suggestions: List<PlaceSuggestion> = emptyList(),
+    val isCalculatingRoute: Boolean = false,
+    val route: CyclingRoute? = null,
+    val isProjectingToBike: Boolean = false,
+    val currentStepIndex: Int = 0,
+    val projection: NavigationProjectionUpdate? = null,
+    val statusMessage: String? = null
+)
+
+data class ActiveTripState(
+    val isRecording: Boolean = false,
+    val startTimeMs: Long = 0L,
+    val elapsedSec: Long = 0L,
+    val distanceKm: Float = 0f,
+    val maxSpeedKmh: Float = 0f,
+    val avgSpeedKmh: Float = 0f,
+    val startOdoRaw: Long? = null,
+    val startGpsDistanceKm: Float = 0f
+)
+
+/**
+ * ViewModel central de l'application Virvolt 900 B02N
+ */
+class VirvoltViewModel(
+    private val app: VirvoltApplication,
+    private val lifecycleOwner: LifecycleOwner
+) : AndroidViewModel(app) {
+
+    companion object {
+        private const val TAG = "VirvoltViewModel"
+    }
+
+    private val prefs = app.devicePreferences
+    private val tripDao = app.database.tripDao()
+    private val bleScanner = app.bleScanner
+    private val gpsTracker = app.gpsTracker
+
+    private val telemetryDecoder = TelemetryDecoder(
+        odoScaleFactor = prefs.odoScaleFactor,
+        tripScaleFactor = prefs.tripScaleFactor
+    )
+
+    private var virvoltClient: VirvoltClient? = null
+    private var clientObserversJob: Job? = null
+    private var connectJob: Job? = null
+    private var tripTimerJob: Job? = null
+    private var navigationProjectionJob: Job? = null
+
+    // --- BLE Scanner & sélection ---
+    val scannedDevices: StateFlow<List<ScannedBleDevice>> = bleScanner.devices
+    val isScanning: StateFlow<Boolean> = bleScanner.isScanning
+    val scanError: StateFlow<String?> = bleScanner.scanError
+
+    private val _selectedDeviceAddress = MutableStateFlow(prefs.lastDeviceAddress)
+    val selectedDeviceAddress: StateFlow<String> = _selectedDeviceAddress.asStateFlow()
+
+    private val _selectedDeviceName = MutableStateFlow(prefs.lastDeviceName)
+    val selectedDeviceName: StateFlow<String> = _selectedDeviceName.asStateFlow()
+
+    private val _autoReconnect = MutableStateFlow(prefs.autoReconnect)
+    val autoReconnect: StateFlow<Boolean> = _autoReconnect.asStateFlow()
+
+    // --- Connexion & Télémétrie ---
+    private val _connectionState = MutableStateFlow(ConnectionState.DISCONNECTED)
+    val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
+
+    private val _statusMessage = MutableStateFlow(
+        if (prefs.lastDeviceAddress.isBlank()) {
+            "Aucun vélo appairé — scanne le QR code ou un vélo BLE"
+        } else {
+            "Déconnecté (${prefs.lastDeviceAddress})"
+        }
+    )
+    val statusMessage: StateFlow<String> = _statusMessage.asStateFlow()
+
+    private val _rssi = MutableStateFlow<Int?>(null)
+    val rssi: StateFlow<Int?> = _rssi.asStateFlow()
+
+    private val _telemetry = MutableStateFlow(DecodedTelemetry())
+    val telemetry: StateFlow<DecodedTelemetry> = _telemetry.asStateFlow()
+
+    // --- Réglages écran B02N (table 0x10) & Phare ---
+    private val _displayRegisters = MutableStateFlow(DisplayRegisters.defaultSchema)
+    val displayRegisters: StateFlow<List<DisplayRegisterEntry>> = _displayRegisters.asStateFlow()
+
+    private val _isReadingRegisters = MutableStateFlow(false)
+    val isReadingRegisters: StateFlow<Boolean> = _isReadingRegisters.asStateFlow()
+
+    private val _registerFeedback = MutableStateFlow<String?>(null)
+    val registerFeedback: StateFlow<String?> = _registerFeedback.asStateFlow()
+
+    private val _headlightOffset = MutableStateFlow(prefs.headlightOffset)
+    val headlightOffset: StateFlow<Int> = _headlightOffset.asStateFlow()
+
+    private val _headlightOn = MutableStateFlow(false)
+    val headlightOn: StateFlow<Boolean> = _headlightOn.asStateFlow()
+
+    private val _odoScaleFactor = MutableStateFlow(prefs.odoScaleFactor)
+    val odoScaleFactor: StateFlow<Float> = _odoScaleFactor.asStateFlow()
+
+    private val _tripScaleFactor = MutableStateFlow(prefs.tripScaleFactor)
+    val tripScaleFactor: StateFlow<Float> = _tripScaleFactor.asStateFlow()
+
+    // --- Trajets (Room) ---
+    val trips: StateFlow<List<TripEntity>> = tripDao.observeAll().stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = emptyList()
+    )
+
+    private val _activeTrip = MutableStateFlow(ActiveTripState())
+    val activeTrip: StateFlow<ActiveTripState> = _activeTrip.asStateFlow()
+
+    // --- GPS / Navigation ---
+    val gpsState: StateFlow<GpsTrackState> = gpsTracker.state
+
+    private val _navigationUi = MutableStateFlow(NavigationUiState())
+    val navigationUi: StateFlow<NavigationUiState> = _navigationUi.asStateFlow()
+
+    init {
+        attachClientForAddress(prefs.lastDeviceAddress)
+    }
+
+    // --- BLE Scan & Sélection ---
+
+    fun startScan() {
+        bleScanner.startScan()
+    }
+
+    fun stopScan() {
+        bleScanner.stopScan()
+    }
+
+    fun selectDevice(address: String, name: String, connectImmediately: Boolean = true) {
+        val normalized = address.trim().uppercase()
+        if (normalized.isEmpty()) return
+
+        bleScanner.stopScan()
+        prefs.lastDeviceAddress = normalized
+        prefs.lastDeviceName = name.ifBlank { "VIRVOLT" }
+        _selectedDeviceAddress.value = normalized
+        _selectedDeviceName.value = prefs.lastDeviceName
+
+        telemetryDecoder.reset()
+        _telemetry.value = DecodedTelemetry()
+
+        attachClientForAddress(normalized)
+        if (connectImmediately) {
+            connect()
+        }
+    }
+
+    /**
+     * Traite un QR code scanné sur l'écran du vélo : extrait l'adresse MAC, la mémorise et se connecte
+     */
+    fun onBikeQrScanned(rawValue: String): Boolean {
+        val parsed = BikeQrParser.parse(rawValue)
+        if (parsed == null) {
+            Log.w(TAG, "QR code non reconnu comme adresse MAC: $rawValue")
+            _statusMessage.value = "QR code sans adresse MAC reconnue : \"${rawValue.take(60)}\""
+            return false
+        }
+
+        Log.i(TAG, "QR code vélo décodé : MAC=${parsed.macAddress}, nom=${parsed.deviceName}")
+        _statusMessage.value = "QR scanné : ${parsed.macAddress} — connexion..."
+        selectDevice(
+            address = parsed.macAddress,
+            name = parsed.deviceName,
+            connectImmediately = true
+        )
+        return true
+    }
+
+    fun onQrScanFailed(message: String) {
+        _statusMessage.value = message
+    }
+
+    fun setAutoReconnect(enabled: Boolean) {
+        prefs.autoReconnect = enabled
+        _autoReconnect.value = enabled
+        virvoltClient?.autoReconnectEnabled = enabled
+    }
+
+    private fun attachClientForAddress(address: String) {
+        clientObserversJob?.cancel()
+        if (address.isBlank()) {
+            virvoltClient = null
+            _connectionState.value = ConnectionState.DISCONNECTED
+            _statusMessage.value = "Aucun vélo appairé — scanne le QR code ou un vélo BLE"
+            _rssi.value = null
+            return
+        }
+        val client = app.getOrCreateClient(address, lifecycleOwner)
+        virvoltClient = client
+
+        if (client == null) {
+            _connectionState.value = ConnectionState.ERROR
+            _statusMessage.value = "Bluetooth indisponible ou MAC invalide ($address)"
+            _rssi.value = null
+            return
+        }
+
+        _connectionState.value = client.connectionState.value
+        _statusMessage.value = client.statusMessage.value
+        _rssi.value = client.rssi.value
+
+        clientObserversJob = viewModelScope.launch {
+            launch {
+                client.connectionState.collect { state ->
+                    _connectionState.value = state
+                }
+            }
+            launch {
+                client.statusMessage.collect { msg ->
+                    _statusMessage.value = msg
+                }
+            }
+            launch {
+                client.rssi.collect { value ->
+                    _rssi.value = value
+                }
+            }
+            launch {
+                client.telemetryFlow.collect { batch ->
+                    batch.forEach { data ->
+                        val decoded = telemetryDecoder.onTelemetry(data)
+                        _telemetry.value = decoded
+                        updateActiveTripMetrics(decoded, gpsState.value)
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Connexion BLE ---
+
+    fun connect() {
+        val client = virvoltClient ?: app.getOrCreateClient(_selectedDeviceAddress.value, lifecycleOwner)
+            ?.also { attachClientForAddress(_selectedDeviceAddress.value) }
+
+        if (client == null) {
+            Log.e(TAG, "Impossible de connecter : aucun vélo sélectionné")
+            _statusMessage.value = if (_selectedDeviceAddress.value.isBlank()) {
+                "Aucun vélo appairé : utilise « Scanner QR » ou la loupe BLE"
+            } else {
+                "Erreur : adaptateur Bluetooth non disponible"
+            }
+            _connectionState.value = ConnectionState.ERROR
+            return
+        }
+
+        if (connectJob?.isActive == true) {
+            Log.i(TAG, "Connexion déjà en cours")
+            return
+        }
+
+        bleScanner.stopScan()
+        connectJob = viewModelScope.launch {
+            Log.i(TAG, "Lancement connexion BLE vers ${client.deviceAddress}...")
+            client.connect()
+        }
+    }
+
+    fun disconnect() {
+        connectJob?.cancel()
+        connectJob = null
+        virvoltClient?.disconnect()
+    }
+
+    // --- Réglages table 0x10 & Phare ---
+
+    fun readAllDisplayRegisters() {
+        val client = virvoltClient
+        if (client == null || !client.isConnected()) {
+            _registerFeedback.value = "Connecte d'abord le vélo pour lire la table 0x10"
+            return
+        }
+        if (_isReadingRegisters.value) return
+
+        viewModelScope.launch {
+            _isReadingRegisters.value = true
+            _registerFeedback.value = "Lecture de la table 0x10 en cours..."
+            try {
+                val updated = DisplayRegisters.readAll(client)
+                _displayRegisters.value = updated
+                val readCount = updated.count { it.rawBytes != null }
+                _registerFeedback.value = "$readCount / ${updated.size} registres lus sur la table 0x10"
+            } catch (e: Exception) {
+                Log.e(TAG, "Erreur lecture registres", e)
+                _registerFeedback.value = "Erreur lecture : ${e.message}"
+            } finally {
+                _isReadingRegisters.value = false
+            }
+        }
+    }
+
+    fun readSingleRegister(offset: Int, length: Int = 1) {
+        val client = virvoltClient
+        if (client == null || !client.isConnected()) {
+            _registerFeedback.value = "Vélo non connecté"
+            return
+        }
+
+        viewModelScope.launch {
+            val bytes = client.readDisplayRegister(offset, length)
+            if (bytes != null) {
+                val hex = bytes.joinToString(" ") { "%02X".format(it) }
+                _registerFeedback.value = "READ off=$offset ($length B) -> [$hex]"
+                _displayRegisters.value = _displayRegisters.value.map { entry ->
+                    if (entry.offset == offset) entry.withBytes(bytes) else entry
+                }
+            } else {
+                _registerFeedback.value = "Échec lecture offset $offset"
+            }
+        }
+    }
+
+    fun writeRegisterByte(offset: Int, value: Int) {
+        val client = virvoltClient
+        if (client == null || !client.isConnected()) {
+            _registerFeedback.value = "Vélo non connecté"
+            return
+        }
+        if (offset !in 0..255 || value !in 0..255) {
+            _registerFeedback.value = "Offset ou valeur hors plage (0..255)"
+            return
+        }
+
+        viewModelScope.launch {
+            val ok = client.writeDisplayRegister(offset, byteArrayOf(value.toByte()))
+            if (ok) {
+                _registerFeedback.value = "WRITE off=$offset val=0x%02X ($value) -> OK".format(value)
+                // Relire immédiatement le registre pour confirmer
+                val readBack = client.readDisplayRegister(offset, 1)
+                if (readBack != null) {
+                    _displayRegisters.value = _displayRegisters.value.map { entry ->
+                        if (entry.offset == offset) entry.withBytes(readBack) else entry
+                    }
+                }
+            } else {
+                _registerFeedback.value = "WRITE off=$offset val=$value -> ÉCHEC / pas d'ACK"
+            }
+        }
+    }
+
+    fun setHeadlightOffset(offset: Int) {
+        val clamped = offset.coerceIn(0, 255)
+        prefs.headlightOffset = clamped
+        _headlightOffset.value = clamped
+    }
+
+    fun toggleHeadlight() {
+        val nextOn = !_headlightOn.value
+        val offset = _headlightOffset.value
+        val client = virvoltClient
+        if (client == null || !client.isConnected()) {
+            _registerFeedback.value = "Connecte le vélo pour tester le phare (offset $offset)"
+            return
+        }
+
+        viewModelScope.launch {
+            val value: Byte = if (nextOn) 0x01 else 0x00
+            val ok = client.writeDisplayRegister(offset, byteArrayOf(value))
+            if (ok) {
+                _headlightOn.value = nextOn
+                _registerFeedback.value =
+                    "Phare ${if (nextOn) "ON" else "OFF"} envoyé (table 0x10, off=$offset) -> ACK OK"
+            } else {
+                _registerFeedback.value =
+                    "Pas d'ACK pour phare (off=$offset, val=${value.toInt()})"
+            }
+        }
+    }
+
+    fun updateCalibrationScales(odoScale: Float, tripScale: Float) {
+        if (odoScale <= 0f || tripScale <= 0f) return
+        prefs.odoScaleFactor = odoScale
+        prefs.tripScaleFactor = tripScale
+        _odoScaleFactor.value = odoScale
+        _tripScaleFactor.value = tripScale
+        _telemetry.value = telemetryDecoder.updateScales(odoScale, tripScale)
+        _registerFeedback.value = "Coefficients mis à jour (ODO=$odoScale, Trip=$tripScale)"
+    }
+
+    // --- Enregistrement de trajet (Room) ---
+
+    fun startTripRecording() {
+        if (_activeTrip.value.isRecording) return
+
+        val now = System.currentTimeMillis()
+        val currentOdo = _telemetry.value.rawOdometer
+        val currentGpsDist = gpsState.value.gpsDistanceKm
+
+        if (gpsTracker.hasLocationPermission() && !gpsState.value.isTracking) {
+            gpsTracker.startTracking()
+        }
+
+        _activeTrip.value = ActiveTripState(
+            isRecording = true,
+            startTimeMs = now,
+            elapsedSec = 0L,
+            distanceKm = 0f,
+            maxSpeedKmh = 0f,
+            avgSpeedKmh = 0f,
+            startOdoRaw = currentOdo,
+            startGpsDistanceKm = currentGpsDist
+        )
+
+        tripTimerJob?.cancel()
+        tripTimerJob = viewModelScope.launch {
+            while (isActive && _activeTrip.value.isRecording) {
+                delay(1000L)
+                updateActiveTripMetrics(_telemetry.value, gpsState.value)
+            }
+        }
+    }
+
+    fun stopAndSaveTrip() {
+        val current = _activeTrip.value
+        if (!current.isRecording) return
+
+        tripTimerJob?.cancel()
+        tripTimerJob = null
+
+        val endTimeMs = System.currentTimeMillis()
+        val durationSec = ((endTimeMs - current.startTimeMs) / 1000L).coerceAtLeast(1L)
+        val avgSpeed = if (durationSec > 0L) (current.distanceKm / (durationSec / 3600f)) else 0f
+
+        val entity = TripEntity(
+            startTimeMs = current.startTimeMs,
+            endTimeMs = endTimeMs,
+            durationSec = durationSec,
+            distanceKm = current.distanceKm,
+            maxSpeedKmh = current.maxSpeedKmh,
+            avgSpeedKmh = avgSpeed,
+            startOdoRaw = current.startOdoRaw,
+            endOdoRaw = _telemetry.value.rawOdometer,
+            deviceAddress = _selectedDeviceAddress.value
+        )
+
+        _activeTrip.value = ActiveTripState(isRecording = false)
+
+        viewModelScope.launch {
+            tripDao.insert(entity)
+        }
+    }
+
+    fun deleteTrip(id: Long) {
+        viewModelScope.launch {
+            tripDao.deleteById(id)
+        }
+    }
+
+    fun clearAllTrips() {
+        viewModelScope.launch {
+            tripDao.deleteAll()
+        }
+    }
+
+    private fun updateActiveTripMetrics(decoded: DecodedTelemetry, gps: GpsTrackState) {
+        val trip = _activeTrip.value
+        if (!trip.isRecording) return
+
+        val elapsedSec = ((System.currentTimeMillis() - trip.startTimeMs) / 1000L).coerceAtLeast(1L)
+        val bleDeltaKm = if (trip.startOdoRaw != null && decoded.rawOdometer != null) {
+            ((decoded.rawOdometer - trip.startOdoRaw).coerceAtLeast(0L)) * _odoScaleFactor.value
+        } else {
+            0f
+        }
+        val gpsDeltaKm = (gps.gpsDistanceKm - trip.startGpsDistanceKm).coerceAtLeast(0f)
+        val distanceKm = maxOf(bleDeltaKm, gpsDeltaKm)
+
+        val currentSpeed = maxOf(decoded.speedKmh, gps.gpsSpeedKmh)
+        val maxSpeed = maxOf(trip.maxSpeedKmh, currentSpeed)
+        val avgSpeed = if (elapsedSec > 0L) distanceKm / (elapsedSec / 3600f) else 0f
+
+        _activeTrip.value = trip.copy(
+            elapsedSec = elapsedSec,
+            distanceKm = distanceKm,
+            maxSpeedKmh = maxSpeed,
+            avgSpeedKmh = avgSpeed
+        )
+    }
+
+    // --- GPS & Navigation + Projection B02N ---
+
+    fun startGpsTracking() {
+        gpsTracker.startTracking()
+    }
+
+    fun stopGpsTracking() {
+        gpsTracker.stopTracking()
+    }
+
+    fun clearGpsTrack() {
+        gpsTracker.clearTrack()
+    }
+
+    fun searchDestinationAddress(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.length < 2) {
+            _navigationUi.value = _navigationUi.value.copy(
+                suggestions = emptyList(),
+                statusMessage = "Saisis au moins 2 caractères pour rechercher une adresse"
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            _navigationUi.value = _navigationUi.value.copy(
+                isSearching = true,
+                statusMessage = "Recherche d'adresse sur OpenStreetMap..."
+            )
+            val result = RoutingService.searchAddress(trimmed)
+            result.fold(
+                onSuccess = { places ->
+                    _navigationUi.value = _navigationUi.value.copy(
+                        isSearching = false,
+                        suggestions = places,
+                        statusMessage = if (places.isEmpty()) {
+                            "Aucun résultat pour \"$trimmed\""
+                        } else {
+                            "${places.size} adresse(s) trouvée(s) — choisis ta destination"
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    _navigationUi.value = _navigationUi.value.copy(
+                        isSearching = false,
+                        statusMessage = "Erreur recherche adresse : ${err.message ?: "vérifie internet"}"
+                    )
+                }
+            )
+        }
+    }
+
+    fun selectDestinationAndComputeRoute(place: PlaceSuggestion) {
+        if (!gpsState.value.isTracking && gpsTracker.hasLocationPermission()) {
+            gpsTracker.startTracking()
+        }
+
+        gpsTracker.setTargetWaypoint(place.shortName, place.latitude, place.longitude)
+
+        val currentLat = gpsState.value.latitude
+        val currentLon = gpsState.value.longitude
+        if (currentLat == null || currentLon == null) {
+            _navigationUi.value = _navigationUi.value.copy(
+                suggestions = emptyList(),
+                statusMessage = "Destination \"${place.shortName}\" sélectionnée — active le GPS (en attente de position pour calculer la route vélo)"
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            _navigationUi.value = _navigationUi.value.copy(
+                isCalculatingRoute = true,
+                suggestions = emptyList(),
+                statusMessage = "Calcul de l'itinéraire vélo vers ${place.shortName}..."
+            )
+
+            val routeResult = RoutingService.fetchCyclingRoute(currentLat, currentLon, place)
+            routeResult.fold(
+                onSuccess = { route ->
+                    val initialProjection = RoutingService.computeProjectionUpdate(
+                        route = route,
+                        currentLat = currentLat,
+                        currentLon = currentLon,
+                        previousStepIndex = 0
+                    )
+                    _navigationUi.value = _navigationUi.value.copy(
+                        isCalculatingRoute = false,
+                        route = route,
+                        currentStepIndex = initialProjection.currentStepIndex,
+                        projection = initialProjection,
+                        statusMessage = "Itinéraire prêt : ${route.steps.size} étapes (${route.totalDistanceMeters} m)"
+                    )
+                },
+                onFailure = { err ->
+                    _navigationUi.value = _navigationUi.value.copy(
+                        isCalculatingRoute = false,
+                        statusMessage = "Erreur calcul itinéraire : ${err.message}"
+                    )
+                }
+            )
+        }
+    }
+
+    fun startBikeNavigationProjection() {
+        val route = _navigationUi.value.route
+        if (route == null) {
+            _navigationUi.value = _navigationUi.value.copy(
+                statusMessage = "Choisis d'abord une destination pour calculer l'itinéraire"
+            )
+            return
+        }
+        val client = virvoltClient
+        if (client == null || !client.isConnected()) {
+            _navigationUi.value = _navigationUi.value.copy(
+                statusMessage = "Connecte d'abord le vélo en BLE pour projeter sur l'écran B02N"
+            )
+            return
+        }
+
+        if (!gpsState.value.isTracking && gpsTracker.hasLocationPermission()) {
+            gpsTracker.startTracking()
+        }
+
+        navigationProjectionJob?.cancel()
+        navigationProjectionJob = viewModelScope.launch {
+            val started = client.startNavigationProjection()
+            if (!started) {
+                _navigationUi.value = _navigationUi.value.copy(
+                    isProjectingToBike = false,
+                    statusMessage = "Impossible d'envoyer START navigation au B02N"
+                )
+                return@launch
+            }
+
+            _navigationUi.value = _navigationUi.value.copy(
+                isProjectingToBike = true,
+                statusMessage = "Projection active sur l'écran B02N !"
+            )
+
+            delay(250L)
+
+            while (isActive && _navigationUi.value.isProjectingToBike && client.isConnected()) {
+                val activeRoute = _navigationUi.value.route ?: break
+                val gps = gpsState.value
+                val update = RoutingService.computeProjectionUpdate(
+                    route = activeRoute,
+                    currentLat = gps.latitude,
+                    currentLon = gps.longitude,
+                    previousStepIndex = _navigationUi.value.currentStepIndex
+                )
+                _navigationUi.value = _navigationUi.value.copy(
+                    currentStepIndex = update.currentStepIndex,
+                    projection = update
+                )
+
+                client.sendNavigationProjectionUpdate(
+                    curStepRetainDistanceM = update.curStepRetainDistance,
+                    curIconType = update.curIconType,
+                    nextStepDistanceM = update.nextStepDistance,
+                    nextIconType = update.nextIconType,
+                    nextNextStepDistanceM = update.nextNextStepDistance,
+                    nextNextIconType = update.nextNextIconType,
+                    pathRetainDistanceM = update.pathRetainDistance
+                )
+
+                if (update.arrived) {
+                    _navigationUi.value = _navigationUi.value.copy(
+                        statusMessage = "Arrivé à ${activeRoute.destinationName} !"
+                    )
+                    delay(3000L)
+                    stopBikeNavigationProjection()
+                    break
+                }
+
+                delay(1500L)
+            }
+        }
+    }
+
+    fun stepNavigationPreview(delta: Int) {
+        val route = _navigationUi.value.route ?: return
+        val maxIdx = (route.steps.lastIndex - 1).coerceAtLeast(0)
+        val nextIdx = (_navigationUi.value.currentStepIndex + delta).coerceIn(0, maxIdx)
+        val update = RoutingService.computeProjectionUpdate(
+            route = route,
+            currentLat = null,
+            currentLon = null,
+            previousStepIndex = nextIdx
+        )
+        _navigationUi.value = _navigationUi.value.copy(
+            currentStepIndex = nextIdx,
+            projection = update
+        )
+        val client = virvoltClient
+        if (_navigationUi.value.isProjectingToBike && client != null && client.isConnected()) {
+            viewModelScope.launch {
+                client.sendNavigationProjectionUpdate(
+                    curStepRetainDistanceM = update.curStepRetainDistance,
+                    curIconType = update.curIconType,
+                    nextStepDistanceM = update.nextStepDistance,
+                    nextIconType = update.nextIconType,
+                    nextNextStepDistanceM = update.nextNextStepDistance,
+                    nextNextIconType = update.nextNextIconType,
+                    pathRetainDistanceM = update.pathRetainDistance
+                )
+            }
+        }
+    }
+
+    /**
+     * Envoie une séquence de test directe sur l'écran B02N (droite 150m -> gauche 400m -> total 1200m)
+     */
+    fun sendTestNavigationToBike() {
+        val client = virvoltClient
+        if (client == null || !client.isConnected()) {
+            _navigationUi.value = _navigationUi.value.copy(
+                statusMessage = "Connecte d'abord le vélo en BLE pour tester la projection B02N"
+            )
+            return
+        }
+
+        navigationProjectionJob?.cancel()
+        viewModelScope.launch {
+            val started = client.startNavigationProjection()
+            delay(250L)
+            val sent = client.sendNavigationProjectionUpdate(
+                curStepRetainDistanceM = 150,
+                curIconType = B02nNavIcon.RIGHT,
+                nextStepDistanceM = 400,
+                nextIconType = B02nNavIcon.LEFT,
+                nextNextStepDistanceM = 650,
+                nextNextIconType = B02nNavIcon.ARRIVE,
+                pathRetainDistanceM = 1200
+            )
+            _navigationUi.value = _navigationUi.value.copy(
+                isProjectingToBike = started && sent,
+                statusMessage = if (started && sent) {
+                    "Test envoyé au B02N : Tourner à droite dans 150 m (total 1.2 km)"
+                } else {
+                    "Échec d'envoi du test navigation vers le B02N"
+                }
+            )
+        }
+    }
+
+    fun stopBikeNavigationProjection() {
+        navigationProjectionJob?.cancel()
+        navigationProjectionJob = null
+        val client = virvoltClient
+        _navigationUi.value = _navigationUi.value.copy(
+            isProjectingToBike = false,
+            statusMessage = "Projection navigation arrêtée"
+        )
+        if (client != null && client.isConnected()) {
+            viewModelScope.launch {
+                client.stopNavigationProjection()
+            }
+        }
+    }
+
+    fun clearRoute() {
+        stopBikeNavigationProjection()
+        gpsTracker.clearTargetWaypoint()
+        _navigationUi.value = NavigationUiState()
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        tripTimerJob?.cancel()
+        navigationProjectionJob?.cancel()
+        bleScanner.stopScan()
+        gpsTracker.stopTracking()
+        disconnect()
+    }
+}

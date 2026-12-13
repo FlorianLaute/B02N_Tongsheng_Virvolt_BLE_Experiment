@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Material3 colors for Virvolt app -->
+    <color name="primary">#6200EE</color>
+    <color name="primary_variant">#3700B3</color>
+    <color name="secondary">#03DAC5</color>
+    <color name="secondary_variant">#018786</color>
+    <color name="tertiary">#FF6200</color>
+    <color name="tertiary_variant">#E31D19</color>
+    <color name="background">#FFFBFE</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="on_secondary">#000000</color>
+    <color name="on_tertiary">#FFFFFF</color>
+    <color name="on_background">#000000</color>
+    <color name="on_surface">#000000</color>
+    
+    <!-- Dark theme colors -->
+    <color name="on_primary_inverse">#FFFFFF</color>
+    <color name="on_secondary_inverse">#FFFFFF</color>
+    <color name="on_tertiary_inverse">#000000</color>
+    <color name="background_inverse">#0F1111</color>
+    <color name="surface_inverse">#1C1B1F</color>
+    <color name="on_background_inverse">#FFFFFF</color>
+    <color name="on_surface_inverse">#FFFFFF</color>
+    
+    <!-- Existing colors -->
+    <color name="purple_200">#FFBB86FC</color>
+    <color name="purple_500">#FF6200EE</color>
+    <color name="purple_700">#FF3700B3</color>
+    <color name="teal_200">#FF03DAC5</color>
+    <color name="teal_700">#FF018786</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

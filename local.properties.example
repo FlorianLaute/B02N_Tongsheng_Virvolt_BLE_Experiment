@@ -1,0 +1,9 @@
+# Copier ce fichier vers `local.properties` (ignoré par git) et compléter vos valeurs.
+
+# Chemin vers votre SDK Android
+sdk.dir=/chemin/vers/Android/Sdk
+
+# Clé AES-128 BFIOT pour l'authentification BLE avec l'écran B02N
+# Accepte soit 16 caractères ASCII, soit 32 caractères hexadécimaux.
+# Peut aussi être fournie via la variable d'environnement BFIOT_AES_KEY.
+bfiot.aesKey=REPLACE_WITH_16_CHAR_KEY

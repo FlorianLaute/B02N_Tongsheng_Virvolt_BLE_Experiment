@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Simple light theme without Material3 dependencies -->
+    <style name="Theme.Virvolt" parent="@android:style/Theme.DeviceDefault.Light">
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+
+    <!-- Simple dark theme -->
+    <style name="Theme.Virvolt.Dark" parent="@android:style/Theme.DeviceDefault">
+        <item name="android:statusBarColor">#1C1B1F</item>
+        <item name="android:navigationBarColor">#1C1B1F</item>
+        <item name="android:windowBackground">@color/background_inverse</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>
