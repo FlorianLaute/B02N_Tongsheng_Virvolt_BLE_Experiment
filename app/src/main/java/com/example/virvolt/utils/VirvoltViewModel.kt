@@ -20,6 +20,8 @@ import com.example.virvolt.data.local.SavedDestinationEntity
 import com.example.virvolt.data.local.TripEntity
 import com.example.virvolt.navigation.CyclingProfile
 import com.example.virvolt.navigation.CyclingRoute
+import com.example.virvolt.navigation.GpsFixCandidate
+import com.example.virvolt.navigation.GpsFixFilter
 import com.example.virvolt.navigation.GpsPoint
 import com.example.virvolt.navigation.GpsTrackState
 import com.example.virvolt.navigation.GpxCodec
@@ -118,6 +120,8 @@ class VirvoltViewModel(
     private var lastTripTickMs: Long = 0L
     private var lastForegroundNotifMs: Long = 0L
     private val activeTripPoints = mutableListOf<GpsPoint>()
+    private var activeTripGpsDistanceKm: Float = 0f
+    private var lastRecordedTripFixTimeMs: Long = 0L
     private val activeTripSamples = mutableListOf<TripMetricSample>()
     private var lastSampleElapsedSec: Long = -10L
     private var tripStartBatteryPercent: Int? = null
@@ -731,18 +735,23 @@ class VirvoltViewModel(
         accumulatedPausedMs = 0L
         lastTripTickMs = now
         activeTripPoints.clear()
+        activeTripGpsDistanceKm = 0f
+        lastRecordedTripFixTimeMs = 0L
         activeTripSamples.clear()
         lastSampleElapsedSec = -10L
         tripStartBatteryPercent = _telemetry.value.batteryPercent
-        val curLat = gpsState.value.latitude
-        val curLon = gpsState.value.longitude
-        if (curLat != null && curLon != null) {
+        val curGps = gpsState.value
+        val curLat = curGps.latitude
+        val curLon = curGps.longitude
+        if (curGps.isGpsReliableForTrack && curLat != null && curLon != null) {
+            val fixTs = if (curGps.lastFixTimeMs > 0L) curGps.lastFixTimeMs else now
+            lastRecordedTripFixTimeMs = fixTs
             activeTripPoints.add(
                 GpsPoint(
                     latitude = curLat,
                     longitude = curLon,
-                    timestampMs = now,
-                    altitudeMeters = gpsState.value.altitudeMeters
+                    timestampMs = fixTs,
+                    altitudeMeters = curGps.altitudeMeters
                 )
             )
         }
@@ -852,6 +861,8 @@ class VirvoltViewModel(
         accumulatedPausedMs = 0L
         lastTripTickMs = 0L
         activeTripPoints.clear()
+        activeTripGpsDistanceKm = 0f
+        lastRecordedTripFixTimeMs = 0L
         activeTripSamples.clear()
         lastSampleElapsedSec = -10L
         tripStartBatteryPercent = null
@@ -879,8 +890,7 @@ class VirvoltViewModel(
         return if (_connectionState.value == ConnectionState.CONNECTED) {
             decoded.speedKmh to true
         } else {
-            val reliable = gps.latitude != null && (gps.accuracyMeters ?: 999f) <= 25f
-            gps.gpsSpeedKmh to reliable
+            gps.gpsSpeedKmh to gps.isGpsReliableForTrack
         }
     }
 
@@ -929,16 +939,36 @@ class VirvoltViewModel(
             }
             val lat = gps.latitude
             val lon = gps.longitude
-            if (lat != null && lon != null) {
+            val fixTimeMs = gps.lastFixTimeMs
+            if (gps.isGpsReliableForTrack &&
+                lat != null &&
+                lon != null &&
+                fixTimeMs > lastRecordedTripFixTimeMs
+            ) {
+                val candidate = GpsFixCandidate(
+                    provider = gps.provider ?: "gps",
+                    latitude = lat,
+                    longitude = lon,
+                    accuracyMeters = gps.accuracyMeters,
+                    altitudeMeters = gps.altitudeMeters,
+                    verticalAccuracyMeters = null,
+                    speedMps = gps.gpsSpeedKmh / 3.6f,
+                    bearingDeg = gps.bearingDeg,
+                    timeMs = fixTimeMs,
+                    isLiveFix = true
+                )
                 val lastPt = activeTripPoints.lastOrNull()
-                val movedEnough = lastPt == null ||
-                    RoutingService.haversineMeters(lastPt.latitude, lastPt.longitude, lat, lon) >= 5f
-                if (movedEnough) {
+                if (GpsFixFilter.shouldAcceptForTrack(candidate, lastPt)) {
+                    if (lastPt != null) {
+                        val deltaM = RoutingService.haversineMeters(lastPt.latitude, lastPt.longitude, lat, lon)
+                        activeTripGpsDistanceKm += deltaM / 1000f
+                    }
+                    lastRecordedTripFixTimeMs = fixTimeMs
                     activeTripPoints.add(
                         GpsPoint(
                             latitude = lat,
                             longitude = lon,
-                            timestampMs = now,
+                            timestampMs = fixTimeMs,
                             altitudeMeters = gps.altitudeMeters
                         )
                     )
@@ -954,7 +984,7 @@ class VirvoltViewModel(
         } else {
             0f
         }
-        val gpsDeltaKm = (gps.gpsDistanceKm - trip.startGpsDistanceKm).coerceAtLeast(0f)
+        val gpsDeltaKm = activeTripGpsDistanceKm
         val distanceKm = maxOf(bleDeltaKm, gpsDeltaKm)
 
         val currentSpeed = if (_connectionState.value == ConnectionState.CONNECTED) {

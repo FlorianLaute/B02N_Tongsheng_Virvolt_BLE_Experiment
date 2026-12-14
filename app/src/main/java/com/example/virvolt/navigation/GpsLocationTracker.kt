@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.util.Log
@@ -30,6 +31,9 @@ data class GpsTrackState(
     val gpsSpeedKmh: Float = 0f,
     val bearingDeg: Float = 0f,
     val accuracyMeters: Float? = null,
+    val provider: String? = null,
+    val lastFixTimeMs: Long = 0L,
+    val isGpsReliableForTrack: Boolean = false,
     val gpsDistanceKm: Float = 0f,
     val trackPoints: List<GpsPoint> = emptyList(),
     val targetName: String? = null,
@@ -40,7 +44,11 @@ data class GpsTrackState(
 )
 
 /**
- * Suivi GPS natif (LocationManager) pour carte/tracé local, vitesse GPS et guidage vers point cible.
+ * Suivi GPS natif (LocationManager) avec arbitrage strict GPS satellite vs Réseau :
+ * - NETWORK_PROVIDER ne sert qu'au centrage initial de la carte avant le premier fix GPS
+ *   et est totalement ignoré dès que le GPS satellite fonctionne (plus aucun saut de 500 m).
+ * - Seuls les fixes GPS satellites en direct (précision <= 25 m, vitesse plausible <= 90 km/h)
+ *   alimentent le tracé GPX, la distance GPS et le lissage d'altitude.
  */
 class GpsLocationTracker(private val context: Context) {
 
@@ -48,18 +56,21 @@ class GpsLocationTracker(private val context: Context) {
         private const val TAG = "GpsLocationTracker"
         private const val MIN_TIME_MS = 1000L
         private const val MIN_DISTANCE_M = 2f
-        private const val MAX_TRACK_POINTS = 1000
+        private const val MAX_TRACK_POINTS = 3000
     }
 
     private val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
-    private var lastLocation: Location? = null
+    private var lastDisplayLocation: Location? = null
+    private var lastGoodGpsTimeMs: Long = 0L
+    private var lastAcceptedTrackPoint: GpsPoint? = null
+    private var smoothedAltitudeM: Double? = null
 
     private val _state = MutableStateFlow(GpsTrackState(hasPermission = hasLocationPermission()))
     val state: StateFlow<GpsTrackState> = _state.asStateFlow()
 
     private val listener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
-            handleLocation(location)
+            handleLocation(location, isLiveFix = true)
         }
 
         override fun onProviderEnabled(provider: String) {
@@ -67,7 +78,9 @@ class GpsLocationTracker(private val context: Context) {
         }
 
         override fun onProviderDisabled(provider: String) {
-            _state.value = _state.value.copy(statusText = "Fournisseur désactivé ($provider)")
+            if (provider == LocationManager.GPS_PROVIDER) {
+                _state.value = _state.value.copy(statusText = "GPS satellite désactivé")
+            }
         }
 
         @Deprecated("Deprecated in Java")
@@ -117,20 +130,23 @@ class GpsLocationTracker(private val context: Context) {
                     listener,
                     Looper.getMainLooper()
                 )
-                lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)?.let { handleLocation(it, countDistance = false) }
+                lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)?.let {
+                    handleLocation(it, isLiveFix = false)
+                }
                 started = true
             }
             if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                // Secours basse fréquence pour centrage carte uniquement (jamais enregistré dans le GPX)
                 lm.requestLocationUpdates(
                     LocationManager.NETWORK_PROVIDER,
-                    MIN_TIME_MS * 2,
-                    MIN_DISTANCE_M * 2,
+                    5000L,
+                    25f,
                     listener,
                     Looper.getMainLooper()
                 )
                 if (!started) {
                     lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)?.let {
-                        handleLocation(it, countDistance = false)
+                        handleLocation(it, isLiveFix = false)
                     }
                 }
                 started = true
@@ -160,12 +176,14 @@ class GpsLocationTracker(private val context: Context) {
         _state.value = _state.value.copy(
             isTracking = false,
             gpsSpeedKmh = 0f,
+            isGpsReliableForTrack = false,
             statusText = "GPS en pause"
         )
     }
 
     fun clearTrack() {
-        lastLocation = null
+        lastAcceptedTrackPoint = null
+        smoothedAltitudeM = null
         _state.value = _state.value.copy(
             gpsDistanceKm = 0f,
             trackPoints = emptyList()
@@ -174,7 +192,7 @@ class GpsLocationTracker(private val context: Context) {
 
     fun setTargetWaypoint(name: String, latitude: Double, longitude: Double) {
         val waypoint = GpsPoint(latitude, longitude)
-        val currentLoc = lastLocation
+        val currentLoc = lastDisplayLocation
         val (dist, bearing) = computeGuidance(currentLoc, waypoint)
         _state.value = _state.value.copy(
             targetName = name,
@@ -193,46 +211,113 @@ class GpsLocationTracker(private val context: Context) {
         )
     }
 
-    private fun handleLocation(location: Location, countDistance: Boolean = true) {
-        val prev = lastLocation
-        var addedKm = 0f
-        if (countDistance && prev != null) {
-            val deltaM = prev.distanceTo(location)
-            // Filtrer le bruit GPS statique (< 2m) et les sauts aberrants (> 200m/s)
-            if (deltaM in 2f..200f) {
-                addedKm = deltaM / 1000f
-            }
+    private fun handleLocation(location: Location, isLiveFix: Boolean) {
+        val provider = location.provider ?: ""
+        val fixTimeMs = if (location.time > 0L) location.time else System.currentTimeMillis()
+        val accuracy = if (location.hasAccuracy()) location.accuracy else null
+        val verticalAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && location.hasVerticalAccuracy()) {
+            location.verticalAccuracyMeters
+        } else {
+            null
         }
-        lastLocation = location
+        val rawAltitude = if (location.hasAltitude() && GpsFixFilter.isSatelliteProvider(provider)) {
+            location.altitude
+        } else {
+            null
+        }
 
-        val current = _state.value
-        val nextAlt = if (location.hasAltitude()) location.altitude else current.altitudeMeters
-        val nextPoints = (current.trackPoints + GpsPoint(
+        val candidate = GpsFixCandidate(
+            provider = provider,
             latitude = location.latitude,
             longitude = location.longitude,
-            altitudeMeters = nextAlt
-        )).takeLast(MAX_TRACK_POINTS)
+            accuracyMeters = accuracy,
+            altitudeMeters = rawAltitude,
+            verticalAccuracyMeters = verticalAcc,
+            speedMps = if (location.hasSpeed()) location.speed else null,
+            bearingDeg = if (location.hasBearing()) location.bearing else null,
+            timeMs = fixTimeMs,
+            isLiveFix = isLiveFix
+        )
+
+        // Ignorer NETWORK_PROVIDER dès qu'un fix GPS satellite récent existe
+        if (!GpsFixFilter.shouldAcceptForDisplay(candidate, lastGoodGpsTimeMs)) {
+            return
+        }
+
+        val isSatellite = GpsFixFilter.isSatelliteProvider(provider)
+        if (isSatellite && isLiveFix && (accuracy == null || accuracy <= 35f)) {
+            lastGoodGpsTimeMs = fixTimeMs
+        }
+
+        lastDisplayLocation = location
+
+        // Lissage EMA de l'altitude GPS satellite uniquement
+        if (isSatellite && isLiveFix && rawAltitude != null) {
+            smoothedAltitudeM = GpsFixFilter.smoothAltitude(
+                previousSmoothed = smoothedAltitudeM,
+                rawAltitude = rawAltitude,
+                horizontalAccuracyMeters = accuracy,
+                verticalAccuracyMeters = verticalAcc
+            )
+        }
+
+        val current = _state.value
+        val reliableForTrack = isLiveFix &&
+            isSatellite &&
+            accuracy != null &&
+            accuracy in 0.1f..GpsFixFilter.MAX_TRACK_ACCURACY_METERS
+
+        var addedKm = 0f
+        var nextPoints = current.trackPoints
+
+        if (GpsFixFilter.shouldAcceptForTrack(candidate, lastAcceptedTrackPoint)) {
+            val prevTrackPt = lastAcceptedTrackPoint
+            val newPt = GpsPoint(
+                latitude = location.latitude,
+                longitude = location.longitude,
+                timestampMs = fixTimeMs,
+                altitudeMeters = smoothedAltitudeM
+            )
+            if (prevTrackPt != null) {
+                val deltaM = RoutingService.haversineMeters(
+                    prevTrackPt.latitude,
+                    prevTrackPt.longitude,
+                    newPt.latitude,
+                    newPt.longitude
+                )
+                addedKm = deltaM / 1000f
+            }
+            lastAcceptedTrackPoint = newPt
+            nextPoints = (current.trackPoints + newPt).takeLast(MAX_TRACK_POINTS)
+        }
+
+        // Vitesse GPS uniquement à partir de fixes satellites fiables en direct
+        val liveGpsSpeedKmh = if (reliableForTrack && location.hasSpeed()) {
+            val kmh = location.speed * 3.6f
+            if (kmh < 0.8f || kmh > 90f) 0f else kmh
+        } else {
+            0f
+        }
 
         val (distToTarget, bearingToTarget) = computeGuidance(location, current.targetWaypoint)
+        val sourceLabel = if (isSatellite) "GPS" else "Réseau"
 
         _state.value = current.copy(
             hasPermission = true,
             latitude = location.latitude,
             longitude = location.longitude,
-            altitudeMeters = if (location.hasAltitude()) location.altitude else current.altitudeMeters,
-            gpsSpeedKmh = if (countDistance && location.hasSpeed()) {
-                val kmh = location.speed * 3.6f
-                if (kmh < 0.8f) 0f else kmh
-            } else {
-                0f
-            },
-            bearingDeg = if (location.hasBearing()) location.bearing else current.bearingDeg,
-            accuracyMeters = if (location.hasAccuracy()) location.accuracy else null,
+            altitudeMeters = smoothedAltitudeM ?: current.altitudeMeters,
+            gpsSpeedKmh = liveGpsSpeedKmh,
+            bearingDeg = if (isSatellite && location.hasBearing()) location.bearing else current.bearingDeg,
+            accuracyMeters = accuracy,
+            provider = provider,
+            lastFixTimeMs = fixTimeMs,
+            isGpsReliableForTrack = reliableForTrack,
             gpsDistanceKm = current.gpsDistanceKm + addedKm,
             trackPoints = nextPoints,
             distanceToTargetMeters = distToTarget,
             bearingToTargetDeg = bearingToTarget,
-            statusText = "Fix GPS (±${location.accuracy.toInt()} m)"
+            statusText = "Fix $sourceLabel (±${accuracy?.toInt() ?: "?"} m)"
         )
     }
 

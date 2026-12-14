@@ -19,7 +19,7 @@ import kotlin.math.sin
  */
 object GpxCodec {
 
-    private const val ELEVATION_DEADBAND_M = 2.0
+    private const val ELEVATION_DEADBAND_M = 4.0
 
     fun exportTripToGpx(
         name: String,
@@ -176,7 +176,7 @@ object GpxCodec {
     /**
      * Sérialise une trace GPS en format texte compact (1 point par ligne) pour stockage Room.
      */
-    fun encodeTrackPoints(points: List<GpsPoint>, maxPoints: Int = 800): String {
+    fun encodeTrackPoints(points: List<GpsPoint>, maxPoints: Int = 2000): String {
         if (points.isEmpty()) return ""
         val sampled = downsample(points, maxPoints)
         return sampled.joinToString("\n") { pt ->
