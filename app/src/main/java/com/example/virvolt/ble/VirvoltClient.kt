@@ -871,14 +871,23 @@ class VirvoltClient(
             CMD_READ_RESP -> Log.d(TAG, "Réponse lecture reçue (offset=${frame.offset}, len=${frame.payload.size})")
             CMD_WRITE_RESP -> Log.d(TAG, "Accusé écriture reçu (offset=${frame.offset})")
             CMD_NOTIFY_DATA -> {
-                // Protocole §8 : le champ OFF sert d'IDENTIFIANT d'enregistrement (id=1, id=9, etc.)
-                val telemetryData = TelemetryData(
-                    id = frame.offset,
-                    data = frame.payload,
-                    timestamp = System.currentTimeMillis(),
-                    parsing = null
-                )
-                _telemetryFlow.tryEmit(listOf(telemetryData))
+                // Protocole §8 : les blocs télémétrie tableau de bord (id=1, id=9) proviennent de src=0x10
+                if (frame.src == DST_DISPLAY) {
+                    val telemetryData = TelemetryData(
+                        id = frame.offset,
+                        data = frame.payload,
+                        timestamp = System.currentTimeMillis(),
+                        parsing = null
+                    )
+                    _telemetryFlow.tryEmit(listOf(telemetryData))
+                } else {
+                    Log.d(
+                        TAG,
+                        "Notification cmd=0x06 ignorée (src=0x%02X != 0x10, off=%d, len=%d)".format(
+                            frame.src, frame.offset, frame.payload.size
+                        )
+                    )
+                }
             }
             CMD_AUTH -> Log.d(TAG, "Réponse AUTH reçue")
             else -> Log.d(TAG, "Commande inconnue: 0x%02X".format(frame.cmd))

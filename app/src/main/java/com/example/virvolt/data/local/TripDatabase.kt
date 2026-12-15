@@ -71,6 +71,9 @@ interface TripDao {
     @Insert
     suspend fun insert(trip: TripEntity): Long
 
+    @Update
+    suspend fun update(trip: TripEntity)
+
     @Query("DELETE FROM trips WHERE id = :id")
     suspend fun deleteById(id: Long)
 

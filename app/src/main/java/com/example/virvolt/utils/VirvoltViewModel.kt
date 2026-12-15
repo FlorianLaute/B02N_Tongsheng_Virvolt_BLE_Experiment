@@ -122,6 +122,7 @@ class VirvoltViewModel(
     private val activeTripPoints = mutableListOf<GpsPoint>()
     private var activeTripGpsDistanceKm: Float = 0f
     private var lastRecordedTripFixTimeMs: Long = 0L
+    private var tripStartCounterRaw: Int? = null
     private val activeTripSamples = mutableListOf<TripMetricSample>()
     private var lastSampleElapsedSec: Long = -10L
     private var tripStartBatteryPercent: Int? = null
@@ -737,6 +738,7 @@ class VirvoltViewModel(
         activeTripPoints.clear()
         activeTripGpsDistanceKm = 0f
         lastRecordedTripFixTimeMs = 0L
+        tripStartCounterRaw = _telemetry.value.rawTripCounter
         activeTripSamples.clear()
         lastSampleElapsedSec = -10L
         tripStartBatteryPercent = _telemetry.value.batteryPercent
@@ -863,6 +865,7 @@ class VirvoltViewModel(
         activeTripPoints.clear()
         activeTripGpsDistanceKm = 0f
         lastRecordedTripFixTimeMs = 0L
+        tripStartCounterRaw = null
         activeTripSamples.clear()
         lastSampleElapsedSec = -10L
         tripStartBatteryPercent = null
@@ -883,6 +886,37 @@ class VirvoltViewModel(
     fun clearAllTrips() {
         viewModelScope.launch {
             tripDao.deleteAll()
+        }
+    }
+
+    /**
+     * Recalcule la distance et la vitesse moyenne d'un trajet enregistré à partir de son tracé GPS
+     * (utile pour corriger un ancien trajet faussé par un delta ODO BLE).
+     */
+    fun repairTripDistanceFromGpsTrack(trip: TripEntity) {
+        val points = GpxCodec.decodeTrackPoints(trip.trackJson)
+        if (points.size < 2) return
+        var distM = 0.0
+        for (i in 1 until points.size) {
+            val d = RoutingService.haversineMeters(
+                points[i - 1].latitude,
+                points[i - 1].longitude,
+                points[i].latitude,
+                points[i].longitude
+            )
+            if (d <= 250f) {
+                distM += d
+            }
+        }
+        val gpsKm = (distM / 1000.0).toFloat()
+        val avgSpeed = if (trip.durationSec > 0L) gpsKm / (trip.durationSec / 3600f) else 0f
+        viewModelScope.launch {
+            tripDao.update(
+                trip.copy(
+                    distanceKm = gpsKm,
+                    avgSpeedKmh = avgSpeed
+                )
+            )
         }
     }
 
@@ -979,13 +1013,33 @@ class VirvoltViewModel(
         val movingSec = activeMovingMs / 1000L
         val pausedSec = accumulatedPausedMs / 1000L
 
-        val bleDeltaKm = if (trip.startOdoRaw != null && decoded.rawOdometer != null) {
-            ((decoded.rawOdometer - trip.startOdoRaw).coerceAtLeast(0L)) * _odoScaleFactor.value
-        } else {
-            0f
-        }
         val gpsDeltaKm = activeTripGpsDistanceKm
-        val distanceKm = maxOf(bleDeltaKm, gpsDeltaKm)
+        val hasValidGpsTrack = activeTripPoints.size >= 2 && gpsDeltaKm > 0.02f
+
+        // Priorité à la distance GPS filtrée lorsqu'une trace GPS est disponible
+        // (immunise contre un coefficient ODO mal calibré ou un compteur ODO vélo buggé).
+        // En secours sans GPS (tunnel / intérieur), on utilise le delta TRIP (0.01 km) puis ODO,
+        // borné par une vitesse physique maximale plausible (65 km/h).
+        val distanceKm = if (hasValidGpsTrack) {
+            gpsDeltaKm
+        } else {
+            val startTripRaw = tripStartCounterRaw
+            val curTripRaw = decoded.rawTripCounter
+            val bleTripDeltaKm = if (startTripRaw != null && curTripRaw != null) {
+                val rawDelta = (curTripRaw - startTripRaw) and 0xFFFF
+                if (rawDelta < 30_000) rawDelta * _tripScaleFactor.value else 0f
+            } else {
+                0f
+            }
+            val bleOdoDeltaKm = if (trip.startOdoRaw != null && decoded.rawOdometer != null) {
+                ((decoded.rawOdometer - trip.startOdoRaw).coerceAtLeast(0L)) * _odoScaleFactor.value
+            } else {
+                0f
+            }
+            val rawFallbackKm = if (bleTripDeltaKm > 0f) bleTripDeltaKm else bleOdoDeltaKm
+            val maxPlausibleKm = (movingSec / 3600f) * 65f + 0.25f
+            if (rawFallbackKm <= maxPlausibleKm) rawFallbackKm else gpsDeltaKm
+        }
 
         val currentSpeed = if (_connectionState.value == ConnectionState.CONNECTED) {
             decoded.speedKmh

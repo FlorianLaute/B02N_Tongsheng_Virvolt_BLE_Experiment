@@ -34,9 +34,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.example.virvolt.navigation.GpsPoint
 import com.example.virvolt.navigation.GpxCodec
+import com.example.virvolt.navigation.RoutingService
 import com.example.virvolt.navigation.TripMetricSample
 import com.example.virvolt.navigation.TripMetricsCodec
 import com.example.virvolt.utils.VirvoltViewModel
+import kotlin.math.abs
 import org.osmdroid.tileprovider.MapTileProviderBasic
 import org.osmdroid.tileprovider.tilesource.XYTileSource
 import org.osmdroid.util.BoundingBox
@@ -147,6 +149,23 @@ fun TripDetailScreen(
         }
 
         val trackPoints = remember(trip.trackJson) { GpxCodec.decodeTrackPoints(trip.trackJson) }
+        val trackGpsDistanceKm = remember(trackPoints) {
+            if (trackPoints.size < 2) {
+                null
+            } else {
+                var meters = 0.0
+                for (i in 1 until trackPoints.size) {
+                    val d = RoutingService.haversineMeters(
+                        trackPoints[i - 1].latitude,
+                        trackPoints[i - 1].longitude,
+                        trackPoints[i].latitude,
+                        trackPoints[i].longitude
+                    )
+                    if (d <= 250f) meters += d
+                }
+                (meters / 1000.0).toFloat()
+            }
+        }
         val samples = remember(trip.metricsJson, trackPoints) {
             TripMetricsCodec.decodeSamples(trip.metricsJson).ifEmpty {
                 TripMetricsCodec.fallbackSamplesFromTrack(trackPoints)
@@ -226,6 +245,57 @@ fun TripDetailScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = Color(0xFF4ADE80)
                         )
+                    }
+                    if (trip.startOdoRaw != null || trip.endOdoRaw != null) {
+                        Text(
+                            text = "ODO brut BLE : ${trip.startOdoRaw ?: "—"} -> ${trip.endOdoRaw ?: "—"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = Color(0xFF94A3B8)
+                        )
+                    }
+                    if (trackGpsDistanceKm != null && abs(trip.distanceKm - trackGpsDistanceKm) > 0.5f) {
+                        Surface(
+                            color = Color(0xFF78350F),
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = String.format(
+                                        Locale.US,
+                                        "Écart détecté : le tracé GPS mesure %.2f km (au lieu de %.2f km).",
+                                        trackGpsDistanceKm,
+                                        trip.distanceKm
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFFDE68A)
+                                )
+                                Button(
+                                    onClick = {
+                                        viewModel.repairTripDistanceFromGpsTrack(trip)
+                                        feedbackMessage = String.format(
+                                            Locale.US,
+                                            "Trajet recalculé depuis le GPS : %.2f km",
+                                            trackGpsDistanceKm
+                                        )
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = String.format(
+                                            Locale.US,
+                                            "Corriger depuis le tracé GPS (%.2f km)",
+                                            trackGpsDistanceKm
+                                        ),
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

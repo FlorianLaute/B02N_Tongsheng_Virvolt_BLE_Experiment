@@ -55,12 +55,14 @@ class TelemetryDecoder(
 ) {
     private val previousPayloads = mutableMapOf<Int, ByteArray>()
     private val recordSnapshots = mutableMapOf<Int, TelemetryRecordSnapshot>()
+    private var lastOdometerTimestampMs: Long = 0L
     private var current = DecodedTelemetry()
 
     @Synchronized
     fun reset() {
         previousPayloads.clear()
         recordSnapshots.clear()
+        lastOdometerTimestampMs = 0L
         current = DecodedTelemetry()
     }
 
@@ -148,8 +150,18 @@ class TelemetryDecoder(
                 }
             }
             9 -> {
-                if (payload.size >= 4) {
-                    rawOdometer = readU32Le(payload, 0)
+                // Le bloc distances/odomètre confirmé fait 16 octets (pos 0..3 = u32_le)
+                if (payload.size >= 16) {
+                    val candidate = readU32Le(payload, 0)
+                    val prevOdo = rawOdometer
+                    val dtMs = (data.timestamp - lastOdometerTimestampMs).coerceAtLeast(1L)
+                    val isGlitchJump = prevOdo != null &&
+                        dtMs < 5_000L &&
+                        kotlin.math.abs(candidate - prevOdo) > 5_000L
+                    if (!isGlitchJump) {
+                        rawOdometer = candidate
+                        lastOdometerTimestampMs = data.timestamp
+                    }
                 }
             }
         }

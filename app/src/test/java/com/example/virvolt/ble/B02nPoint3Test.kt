@@ -80,4 +80,30 @@ class B02nPoint3Test {
         assertEquals(2, fallback.size)
         assertTrue(fallback[1].speedKmh > 10f)
     }
+
+    @Test
+    fun telemetryDecoder_rejectsShortId9AndGlitchOdoJumps() {
+        val decoder = TelemetryDecoder(odoScaleFactor = 0.1f)
+        val valid16 = ByteArray(16).apply {
+            // 61653 = 0x0000F0D5
+            this[0] = 0xD5.toByte()
+            this[1] = 0xF0.toByte()
+        }
+        val first = decoder.onTelemetry(TelemetryData(id = 9, data = valid16, timestamp = 1_000L, parsing = null))
+        assertEquals(61653L, first.rawOdometer)
+
+        // Trame id=9 tronquée (< 16 octets) -> ignorée
+        val shortPayload = byteArrayOf(0x01, 0x02, 0x03, 0x04)
+        val afterShort = decoder.onTelemetry(TelemetryData(id = 9, data = shortPayload, timestamp = 2_000L, parsing = null))
+        assertEquals(61653L, afterShort.rawOdometer)
+
+        // Saut aberrant (+50 000 en 1 s) -> ignoré
+        val glitch16 = ByteArray(16).apply {
+            this[0] = 0xFF.toByte()
+            this[1] = 0xFF.toByte()
+            this[2] = 0x01.toByte()
+        }
+        val afterGlitch = decoder.onTelemetry(TelemetryData(id = 9, data = glitch16, timestamp = 2_500L, parsing = null))
+        assertEquals(61653L, afterGlitch.rawOdometer)
+    }
 }
