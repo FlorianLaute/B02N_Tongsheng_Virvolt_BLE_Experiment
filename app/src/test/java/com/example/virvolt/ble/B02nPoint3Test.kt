@@ -82,28 +82,28 @@ class B02nPoint3Test {
     }
 
     @Test
-    fun telemetryDecoder_rejectsShortId9AndGlitchOdoJumps() {
-        val decoder = TelemetryDecoder(odoScaleFactor = 0.1f)
-        val valid16 = ByteArray(16).apply {
-            // 61653 = 0x0000F0D5
-            this[0] = 0xD5.toByte()
-            this[1] = 0xF0.toByte()
+    fun telemetryDecoder_rejectsShortId1AndGlitchOdoJumps() {
+        val decoder = TelemetryDecoder(odoScaleFactor = 0.01f)
+        val valid21 = ByteArray(21).apply {
+            // ODO à pos 15..18 = 61653 (0x0000F0D5)
+            this[15] = 0xD5.toByte()
+            this[16] = 0xF0.toByte()
         }
-        val first = decoder.onTelemetry(TelemetryData(id = 9, data = valid16, timestamp = 1_000L, parsing = null))
+        val first = decoder.onTelemetry(TelemetryData(id = 1, data = valid21, timestamp = 1_000L, parsing = null))
         assertEquals(61653L, first.rawOdometer)
 
-        // Trame id=9 tronquée (< 16 octets) -> ignorée
-        val shortPayload = byteArrayOf(0x01, 0x02, 0x03, 0x04)
-        val afterShort = decoder.onTelemetry(TelemetryData(id = 9, data = shortPayload, timestamp = 2_000L, parsing = null))
+        // Trame id=1 tronquée (< 19 octets) -> n'écrase pas l'ODO
+        val shortPayload = ByteArray(12)
+        val afterShort = decoder.onTelemetry(TelemetryData(id = 1, data = shortPayload, timestamp = 2_000L, parsing = null))
         assertEquals(61653L, afterShort.rawOdometer)
 
-        // Saut aberrant (+50 000 en 1 s) -> ignoré
-        val glitch16 = ByteArray(16).apply {
-            this[0] = 0xFF.toByte()
-            this[1] = 0xFF.toByte()
-            this[2] = 0x01.toByte()
+        // Saut aberrant (+60 000 en 1 s) -> ignoré
+        val glitch21 = valid21.copyOf().apply {
+            this[15] = 0xFF.toByte()
+            this[16] = 0xFF.toByte()
+            this[17] = 0x01.toByte()
         }
-        val afterGlitch = decoder.onTelemetry(TelemetryData(id = 9, data = glitch16, timestamp = 2_500L, parsing = null))
+        val afterGlitch = decoder.onTelemetry(TelemetryData(id = 1, data = glitch21, timestamp = 2_500L, parsing = null))
         assertEquals(61653L, afterGlitch.rawOdometer)
     }
 }

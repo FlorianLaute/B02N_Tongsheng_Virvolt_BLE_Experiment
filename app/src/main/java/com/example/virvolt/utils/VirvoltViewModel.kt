@@ -122,7 +122,7 @@ class VirvoltViewModel(
     private val activeTripPoints = mutableListOf<GpsPoint>()
     private var activeTripGpsDistanceKm: Float = 0f
     private var lastRecordedTripFixTimeMs: Long = 0L
-    private var tripStartCounterRaw: Int? = null
+    private var tripStartCounterRaw: Long? = null
     private val activeTripSamples = mutableListOf<TripMetricSample>()
     private var lastSampleElapsedSec: Long = -10L
     private var tripStartBatteryPercent: Int? = null
@@ -1025,9 +1025,8 @@ class VirvoltViewModel(
         } else {
             val startTripRaw = tripStartCounterRaw
             val curTripRaw = decoded.rawTripCounter
-            val bleTripDeltaKm = if (startTripRaw != null && curTripRaw != null) {
-                val rawDelta = (curTripRaw - startTripRaw) and 0xFFFF
-                if (rawDelta < 30_000) rawDelta * _tripScaleFactor.value else 0f
+            val bleTripDeltaKm = if (startTripRaw != null && curTripRaw != null && curTripRaw >= startTripRaw) {
+                (curTripRaw - startTripRaw) * _tripScaleFactor.value
             } else {
                 0f
             }

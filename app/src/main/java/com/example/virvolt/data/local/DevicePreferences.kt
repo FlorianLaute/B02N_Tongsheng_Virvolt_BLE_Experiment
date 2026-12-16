@@ -10,6 +10,17 @@ class DevicePreferences(context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    init {
+        // Migration unique : id=1 pos 15..18 (vrai ODO) est à l'échelle 0.01 km (10 m) comme le TRIP
+        if (!prefs.getBoolean(KEY_ODO_SCALE_V2_MIGRATED, false)) {
+            val currentOdoScale = prefs.getFloat(KEY_ODO_SCALE, 0.01f)
+            if (kotlin.math.abs(currentOdoScale - 0.1f) < 0.001f) {
+                prefs.edit().putFloat(KEY_ODO_SCALE, 0.01f).apply()
+            }
+            prefs.edit().putBoolean(KEY_ODO_SCALE_V2_MIGRATED, true).apply()
+        }
+    }
+
     var lastDeviceAddress: String
         get() = prefs.getString(KEY_DEVICE_ADDRESS, "") ?: ""
         set(value) = prefs.edit().putString(KEY_DEVICE_ADDRESS, value.trim().uppercase()).apply()
@@ -23,7 +34,7 @@ class DevicePreferences(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_AUTO_RECONNECT, value).apply()
 
     var odoScaleFactor: Float
-        get() = prefs.getFloat(KEY_ODO_SCALE, 0.1f)
+        get() = prefs.getFloat(KEY_ODO_SCALE, 0.01f)
         set(value) = prefs.edit().putFloat(KEY_ODO_SCALE, value).apply()
 
     var tripScaleFactor: Float
@@ -57,5 +68,6 @@ class DevicePreferences(context: Context) {
         private const val KEY_AUTO_START_TRIP = "auto_start_trip"
         private const val KEY_AUTO_PAUSE_TRIP = "auto_pause_trip"
         private const val KEY_VOICE_GUIDANCE = "voice_guidance_enabled"
+        private const val KEY_ODO_SCALE_V2_MIGRATED = "odo_scale_v2_migrated"
     }
 }

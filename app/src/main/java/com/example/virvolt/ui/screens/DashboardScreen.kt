@@ -380,8 +380,12 @@ fun DashboardScreen(
                             } ?: "—"
                         )
                         BottomStatItem(
+                            label = "ROULAGE",
+                            value = telemetry.totalRidingTimeSec?.let { formatDuration(it) } ?: "—"
+                        )
+                        BottomStatItem(
                             label = "GPS",
-                            value = String.format(Locale.US, "%.1f km/h", gpsState.gpsSpeedKmh)
+                            value = String.format(Locale.US, "%.1f", gpsState.gpsSpeedKmh)
                         )
                     }
                 }

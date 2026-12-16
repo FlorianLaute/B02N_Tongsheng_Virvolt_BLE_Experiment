@@ -51,7 +51,7 @@ data class BikeProfileEntity(
     @PrimaryKey val macAddress: String,
     val displayName: String,
     val wheelDiameterInches: Float = 27.5f,
-    val odoScaleFactor: Float = 0.1f,
+    val odoScaleFactor: Float = 0.01f,
     val tripScaleFactor: Float = 0.01f,
     val headlightOffset: Int = 57,
     val lastConnectedMs: Long = 0L

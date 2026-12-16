@@ -1,6 +1,7 @@
 package com.example.virvolt.ble
 
 import com.example.virvolt.models.TelemetryData
+import kotlin.math.abs
 
 /**
  * Snapshot brut d'un type d'enregistrement télémétrie (cmd=0x06, id = frame.offset)
@@ -29,8 +30,9 @@ data class DecodedTelemetry(
     val activeFault: BikeFaultInfo? = null,
     val rawOdometer: Long? = null,
     val odometerKm: Float? = null,
-    val rawTripCounter: Int? = null,
+    val rawTripCounter: Long? = null,
     val tripKm: Float? = null,
+    val totalRidingTimeSec: Long? = null,
     val totalFramesReceived: Int = 0,
     val lastFrameTimestampMs: Long = 0L,
     val records: Map<Int, TelemetryRecordSnapshot> = emptyMap()
@@ -40,17 +42,19 @@ data class DecodedTelemetry(
  * Décodeur de télémétrie BFIOT B02N
  *
  * - id=1 (21 octets) : bloc tableau de bord (confirmé sur vélo)
+ *   - pos 0 (u8)          : code défaut moteur/contrôleur (0x00 = OK)
  *   - pos 4 (u8)          : état phare / lumière (0 = OFF, != 0 = ON)
  *   - pos 5 (u8)          : niveau PAS courant
  *   - pos 6 (u8)          : niveau PAS max (ex. 5)
  *   - pos 7 (u8)          : batterie % (0..100, ex. 0x64 = 100%)
- *   - pos 9..10 (u16_le)  : vitesse brute (en 0.1 km/h, ex. 9A 00 = 154 = 15.4 km/h)
- *   - pos 11..12 (u16_le) : trajet journalier (en 0.01 km, ex. 33326 = 333.26 km)
- * - id=9 (16 octets) : bloc distances/compteurs (confirmé sur vélo)
- *   - pos 0..3 (u32_le)   : odomètre total (en 0.1 km, ex. 61653 = 6165.3 km)
+ *   - pos 9..10 (u16_le)  : vitesse brute (en 0,1 km/h, ex. 9A 00 = 154 = 15,4 km/h)
+ *   - pos 11..14 (u32_le) : trajet journalier / singleRange (en 0,01 km, ex. 33318 = 333,18 km)
+ *   - pos 15..18 (u32_le) : odomètre total / wholeRange (en 0,01 km, incrémente à l'identique du TRIP)
+ * - id=9 (16 octets) : bloc temps & statistiques (confirmé sur vélo)
+ *   - pos 0..3 (u32_le)   : temps total de roulage en secondes
  */
 class TelemetryDecoder(
-    @Volatile var odoScaleFactor: Float = 0.1f,
+    @Volatile var odoScaleFactor: Float = 0.01f,
     @Volatile var tripScaleFactor: Float = 0.01f
 ) {
     private val previousPayloads = mutableMapOf<Int, ByteArray>()
@@ -112,6 +116,7 @@ class TelemetryDecoder(
         var faultCode = current.faultCode
         var rawOdometer = current.rawOdometer
         var rawTrip = current.rawTripCounter
+        var totalRidingTimeSec = current.totalRidingTimeSec
 
         when (data.id) {
             1 -> {
@@ -145,23 +150,28 @@ class TelemetryDecoder(
                         speedKmh = rawSpeed / 10f
                     }
                 }
-                if (payload.size >= 13) {
-                    rawTrip = readU16Le(payload, 11)
+                if (payload.size >= 15) {
+                    rawTrip = readU32Le(payload, 11)
+                } else if (payload.size >= 13) {
+                    rawTrip = readU16Le(payload, 11).toLong()
                 }
-            }
-            9 -> {
-                // Le bloc distances/odomètre confirmé fait 16 octets (pos 0..3 = u32_le)
-                if (payload.size >= 16) {
-                    val candidate = readU32Le(payload, 0)
+                if (payload.size >= 19) {
+                    val candidateOdo = readU32Le(payload, 15)
                     val prevOdo = rawOdometer
                     val dtMs = (data.timestamp - lastOdometerTimestampMs).coerceAtLeast(1L)
                     val isGlitchJump = prevOdo != null &&
                         dtMs < 5_000L &&
-                        kotlin.math.abs(candidate - prevOdo) > 5_000L
+                        abs(candidateOdo - prevOdo) > 5_000L
                     if (!isGlitchJump) {
-                        rawOdometer = candidate
+                        rawOdometer = candidateOdo
                         lastOdometerTimestampMs = data.timestamp
                     }
+                }
+            }
+            9 -> {
+                // Bloc statistiques (16 octets) : pos 0..3 (u32_le) = temps total de roulage en secondes
+                if (payload.size >= 16) {
+                    totalRidingTimeSec = readU32Le(payload, 0)
                 }
             }
         }
@@ -178,6 +188,7 @@ class TelemetryDecoder(
             odometerKm = rawOdometer?.let { it * odoScaleFactor },
             rawTripCounter = rawTrip,
             tripKm = rawTrip?.let { it * tripScaleFactor },
+            totalRidingTimeSec = totalRidingTimeSec,
             totalFramesReceived = current.totalFramesReceived + 1,
             lastFrameTimestampMs = data.timestamp,
             records = recordSnapshots.toMap()

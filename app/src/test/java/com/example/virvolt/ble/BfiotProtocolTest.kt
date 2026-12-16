@@ -11,9 +11,9 @@ import org.junit.Test
 class BfiotProtocolTest {
 
     @Test
-    fun `telemetry decoder parses captured id=9 odometer block`() {
-        val decoder = TelemetryDecoder(odoScaleFactor = 0.1f, tripScaleFactor = 0.1f)
-        // Exemple capturé réel §8 : cd b8 00 00 b3 07 26 02 18 01 19 00 44 00 01 05
+    fun `telemetry decoder parses captured id=9 riding time block`() {
+        val decoder = TelemetryDecoder(odoScaleFactor = 0.01f, tripScaleFactor = 0.01f)
+        // Exemple capturé réel : cd b8 00 00 ... -> 47309 s (13h 08m 29s de roulage total)
         val payloadId9 = byteArrayOf(
             0xCD.toByte(), 0xB8.toByte(), 0x00, 0x00,
             0xB3.toByte(), 0x07, 0x26, 0x02,
@@ -23,30 +23,43 @@ class BfiotProtocolTest {
 
         val decoded = decoder.onTelemetry(TelemetryData(id = 9, data = payloadId9, timestamp = 1000L, parsing = null))
 
-        assertEquals(47309L, decoded.rawOdometer)
-        assertEquals(4730.9f, decoded.odometerKm!!, 0.05f)
+        assertEquals(47309L, decoded.totalRidingTimeSec)
         assertEquals(1, decoded.totalFramesReceived)
         assertTrue(decoded.records[9]!!.changedIndices.isEmpty())
     }
 
     @Test
-    fun `telemetry decoder parses confirmed id=1 fields and tracks byte diffs`() {
-        val decoder = TelemetryDecoder(odoScaleFactor = 0.1f, tripScaleFactor = 0.01f)
-        // Exemple réel à l'arrêt : 00 00 00 01 00 01 05 64 02 00 00 26 82 00 00 ab 7d c8 00 00 00
+    fun `telemetry decoder parses confirmed id=1 fields (TRIP, ODO, speed, PAS, light) and tracks byte diffs`() {
+        val decoder = TelemetryDecoder(odoScaleFactor = 0.01f, tripScaleFactor = 0.01f)
+        // Capture 1 : TRIP = 25911 (259.11 km), ODO = 13131964 (0x00C860BC)
+        val capture1 = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x05, 0x64,
+            0x02, 0x9A.toByte(), 0x00, 0x37, 0x65, 0x00, 0x00, 0xBC.toByte(),
+            0x60, 0xC8.toByte(), 0x00, 0x00, 0x00
+        )
+        // Capture 2 : TRIP = 33318 (+7407 = +74.07 km), ODO = 13139371 (+7407 = +74.07 km)
         val standstill = byteArrayOf(
             0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x05, 0x64,
             0x02, 0x00, 0x00, 0x26, 0x82.toByte(), 0x00, 0x00, 0xAB.toByte(),
             0x7D, 0xC8.toByte(), 0x00, 0x00, 0x00
         )
 
-        val first = decoder.onTelemetry(TelemetryData(id = 1, data = standstill, timestamp = 1000L, parsing = null))
+        val c1 = decoder.onTelemetry(TelemetryData(id = 1, data = capture1, timestamp = 1000L, parsing = null))
+        assertEquals(25911L, c1.rawTripCounter)
+        assertEquals(13131964L, c1.rawOdometer)
+
+        val first = decoder.onTelemetry(TelemetryData(id = 1, data = standstill, timestamp = 10_000L, parsing = null))
         assertEquals(0.0f, first.speedKmh, 0.01f)
         assertFalse(first.headlightOn!!)
         assertEquals(1, first.pasLevel)
         assertEquals(5, first.maxPasLevel)
         assertEquals(100, first.batteryPercent)
-        assertEquals(33318, first.rawTripCounter)
+        assertEquals(33318L, first.rawTripCounter)
         assertEquals(333.18f, first.tripKm!!, 0.01f)
+        assertEquals(13139371L, first.rawOdometer)
+        // Vérifie que TRIP et ODO ont progressé exactement du même delta (+7407 = +74.07 km)
+        assertEquals(7407L, first.rawTripCounter!! - c1.rawTripCounter!!)
+        assertEquals(7407L, first.rawOdometer!! - c1.rawOdometer!!)
 
         // Simuler phare ON (idx 4), PAS 3 (idx 5), vitesse 15.4 km/h (idx 9..10 = 9A 00 = 154)
         val moving = standstill.copyOf()
@@ -55,12 +68,12 @@ class BfiotProtocolTest {
         moving[9] = 0x9A.toByte()
         moving[10] = 0x00
 
-        val second = decoder.onTelemetry(TelemetryData(id = 1, data = moving, timestamp = 2000L, parsing = null))
+        val second = decoder.onTelemetry(TelemetryData(id = 1, data = moving, timestamp = 12_000L, parsing = null))
         assertTrue(second.headlightOn!!)
         assertEquals(3, second.pasLevel)
         assertEquals(15.4f, second.speedKmh, 0.01f)
         assertEquals(setOf(4, 5, 9), second.records[1]!!.changedIndices)
-        assertEquals(2, second.records[1]!!.updateCount)
+        assertEquals(3, second.records[1]!!.updateCount)
     }
 
     @Test

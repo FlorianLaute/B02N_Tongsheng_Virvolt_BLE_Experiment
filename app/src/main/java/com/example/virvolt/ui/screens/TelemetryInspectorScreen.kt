@@ -80,6 +80,12 @@ fun TelemetryInspectorScreen(
                         color = Color(0xFF94A3B8)
                     )
                     Text(
+                        text = "TRIP (id=1[11..14]) : ${telemetry.rawTripCounter ?: "—"} · ODO (id=1[15..18]) : ${telemetry.rawOdometer ?: "—"} · Temps (id=9[0..3]) : ${telemetry.totalRidingTimeSec?.let { "${it}s" } ?: "—"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = Color(0xFF38BDF8)
+                    )
+                    Text(
                         text = "Les octets surlignés en jaune ont changé sur la dernière trame reçue (cmd=0x06).",
                         style = MaterialTheme.typography.labelSmall,
                         color = Color(0xFF94A3B8)
@@ -179,8 +185,8 @@ fun TelemetryInspectorScreen(
 @Composable
 private fun TelemetryRecordInspectorCard(record: TelemetryRecordSnapshot) {
     val description = when (record.id) {
-        1 -> "Bloc tableau de bord (21 B)"
-        9 -> "Bloc distances / odomètre (16 B)"
+        1 -> "Bloc tableau de bord (21 B : vitesse, TRIP, ODO)"
+        9 -> "Bloc temps / stats (16 B : temps roulage s)"
         else -> "Bloc télémétrie"
     }
 
